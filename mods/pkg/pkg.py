@@ -116,18 +116,36 @@ class Home:
         """Only local additions can be ignored. Upstream files always participate in merges."""
         if kind != "mod":
             return []
-        config = Path(self.root, "pkg-ignore.json")
-        rules = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
-        try:
-            manifest = json.loads(Path(self.path(kind, name), "mod.json").read_text(encoding="utf-8"))
-            declared = manifest.get("pkg", {}).get("ignore", [])
-        except (OSError, ValueError, AttributeError):
-            declared = []
         patterns = []
-        for group in (declared, rules.get("*", []), rules.get(name, [])):
-            if not isinstance(group, list) or not all(isinstance(x, str) for x in group):
-                raise ValueError(f"Invalid ignore patterns for {name}")
-            patterns.extend(group)
+        defaults = Path(__file__).with_name("default-ignore.json")
+        declared = Path(self.path(kind, name), "ignore.json")
+        user = Path(self.root, "pkg-ignore.json")
+        for path in (defaults, declared, user):
+            if not path.is_file():
+                continue
+            try:
+                rules = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                if path != declared:
+                    raise
+                # Another mod may already use this filename for unrelated data.
+                continue
+            if path == declared:
+                if not isinstance(rules, list) or not all(isinstance(x, str) and x for x in rules):
+                    continue
+                # A local-only rule file should not flag its own mod as modified.
+                # visible() still compares it when the upstream package ships it.
+                patterns.append("ignore.json")
+                patterns.extend(rules)
+                continue
+            if isinstance(rules, dict):
+                groups = [rules.get("*", []), rules.get(name, [])]
+            else:
+                raise ValueError(f"Expected a map of mod names to patterns in {path}")
+            for group in groups:
+                if not isinstance(group, list) or not all(isinstance(x, str) and x for x in group):
+                    raise ValueError(f"Expected a list of ignore patterns in {path} for {name}")
+                patterns.extend(group)
         return patterns
 
     def load(self):

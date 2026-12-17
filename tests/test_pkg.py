@@ -149,18 +149,48 @@ class PkgTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(d, "extra")))
         self.assertEqual(len(os.listdir(os.path.join(self.home.data, "backup"))), 1)
 
-    def test_manifest_and_rescan(self):
+    def test_mod_ignore_and_rescan(self):
         self.install("stats", "v3")
         self.run_cmd("adopt")
         d = os.path.join(self.home_dir, "mods", "stats")
-        write(os.path.join(d, "mod.json"), '{"pkg":{"ignore":["cache/"]}}')
+        write(os.path.join(d, "ignore.json"), '["cache/"]')
+        write(os.path.join(d, "mod.json"), '{"place":"left"}')
         write(os.path.join(d, "cache", "data"), "generated")
         self.assertEqual(self.run_cmd("rescan", "stats")["items"][0]["modified"], ["mod.json"])
         self.install("stats", "v3")
+        self.assertEqual(self.run_cmd("list")["items"][0]["status"], "tracked")
+        os.remove(os.path.join(d, "ignore.json"))
         self.assertEqual(self.run_cmd("list")["items"][0]["modified"], ["cache/data"])
         os.remove(os.path.join(d, "cache", "data"))
         self.assertEqual(self.run_cmd("list")["items"][0]["status"], "tracked")
         self.assertEqual(self.run_cmd("rescan")["items"][0]["modified"], [])
+
+    def test_three_layers_apply_only_to_local_mod_additions(self):
+        write(os.path.join(self.home_dir, "mods", "branch-pr", "ignore.json"), '["tmp/", "main.js"]')
+        write(os.path.join(self.home_dir, "pkg-ignore.json"), '{"*":["*.log"],"branch-pr":["local/"]}')
+        local = dict.fromkeys(["bin/herdr-pr", "tmp/file", "trace.log", "local/a", "main.js", "ignore.json"], "new")
+        base = {"main.js": "old", "ignore.json": "old"}
+        patterns = self.home.patterns("mod", "branch-pr")
+        self.assertEqual(pkg.visible(local, base, patterns), {"main.js": "new", "ignore.json": "new"})
+        self.assertEqual(self.home.patterns("layout", "branch-pr"), [])
+        self.assertEqual(self.home.patterns("mod", "other"), ["*.log"])
+
+    def test_unrelated_ignore_json_does_not_break_listing(self):
+        self.install("stats", "v3")
+        self.run_cmd("adopt")
+        for unrelated in ('{"data":1}', 'invalid'):
+            write(os.path.join(self.home_dir, "mods", "stats", "ignore.json"), unrelated)
+            self.assertEqual(self.run_cmd("list")["items"][0]["modified"], ["ignore.json"])
+
+    def test_shipped_ignore_file_is_tracked(self):
+        self.commit_upstream("ex/mods/stats/ignore.json", '["tmp/"]', "declare generated files")
+        self.install("stats", "v3")
+        d = os.path.join(self.home_dir, "mods", "stats")
+        write(os.path.join(d, "ignore.json"), '["tmp/"]')
+        write(os.path.join(d, "tmp", "log"), "generated")
+        self.assertEqual(self.run_cmd("adopt")["adopted"][0]["modified"], [])
+        write(os.path.join(d, "ignore.json"), '["tmp/", "more/"]')
+        self.assertEqual(self.run_cmd("diff", "stats")["files"], ["ignore.json"])
 
     def test_layout_diff_restore_and_portable_home(self):
         layout = os.path.join(self.home_dir, "layouts", "board.json")

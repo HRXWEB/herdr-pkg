@@ -1,0 +1,5 @@
+{
+  "branch-issue": ["bin/herdr-linear"],
+  "branch-pr": ["bin/herdr-pr"],
+  "skillshare": [".bak-update-*/"]
+}

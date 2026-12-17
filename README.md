@@ -21,8 +21,13 @@ python3 "$P" diff NAME --kind mod
 python3 "$P" restore NAME --kind mod --yes
 ```
 
-For generated files, set `"pkg": {"ignore": ["build/"]}` in a mod's `mod.json` or
-create `~/.config/herdr-app/pkg-ignore.json` with global and per-mod patterns:
+### Ignoring local mod files
+
+Three layers contribute patterns. No upstream Git ignore files are fetched.
+
+1. `mods/pkg/default-ignore.json` ships with this fork. It covers the Branch PR and Branch Issue helpers and Skillshare update backups.
+2. A mod can ship `mods/<name>/ignore.json` as a JSON array, for example `["build/", "*.log"]`. A local-only rule file is also ignored. Changes to a rule file shipped upstream are tracked.
+3. Optionally create `~/.config/herdr-app/pkg-ignore.json` to add global or per-mod rules using the same format as the defaults:
 
 ```json
 {
@@ -30,6 +35,9 @@ create `~/.config/herdr-app/pkg-ignore.json` with global and per-mod patterns:
   "example": ["bin/local-tool"]
 }
 ```
+
+A layout tracks only `layouts/<name>.json`. Its neighboring files are outside the comparison.
+The layout file always participates in comparisons. Each mod it references uses its own rules.
 
 Patterns match case-sensitive paths relative to the mod. A trailing slash covers the directory
 tree, and `*` can span slashes. Only local additions are ignored. Upstream files still take
