@@ -24,6 +24,7 @@ const STATUS = {
   update: ["update", "blocked", "Upstream has a newer version."],
   pinned: ["pinned", "muted", "Pinned to a tag or commit; updates skip it (pkg.py unpin NAME to follow upstream)."],
   conflict: ["conflict", "ansi1", "The last update conflicted with your changes; nothing was written."],
+  error: ["check failed", "blocked", "Could not check upstream."],
   modified: ["modified", "working", "Changed here compared with upstream; an update merges your changes in."],
   tracked: ["tracked", "muted", "Checking for updates…"],
   clone: ["clone", "dim", "A copy of one of Herdr's own; only you maintain it."],
@@ -71,7 +72,11 @@ export default class Pkg extends View {
       try { r = await exec(cmd, [...pre, `${appHome()}/mods/pkg/pkg.py`, "--json", ...args], { timeout: TIMEOUT }); break; } catch (e) { err = e; }
     }
     if (!r) throw err;
-    if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().split("\n").pop());
+    if (r.code !== 0) {
+      let result;
+      try { result = JSON.parse(r.stdout); } catch { /* Python traceback */ }
+      throw new Error(result?.reason || result?.items?.find(i => i.reason)?.reason || (r.stderr || r.stdout).trim().split("\n").pop());
+    }
     return JSON.parse(r.stdout);
   }
 
@@ -108,12 +113,68 @@ export default class Pkg extends View {
   status(item) {
     const o = this.outdated[`${item.kind}:${item.name}`];
     if (o?.status === "update" || o?.status === "conflict" || o?.status === "pinned") return o.status;
+    if (o?.status === "error") return "error";
     if (item.status === "modified") return "modified";
     if (item.status === "tracked") return o ? "current" : "tracked";
     return item.status;
   }
 
   // ---- actions
+
+  rescan(cx) {
+    if (this.busy) return;
+    cx.spawn(async (cx) => this.work(cx, "Comparing installed files with recorded commits…", async () => {
+      const result = await this.pkg(["rescan"]);
+      this.items = (await this.pkg(["list"])).items;
+      const count = result.items.filter((i) => i.modified?.length).length;
+      this.message = `Checked ${result.items.length} packages · ${count} modified`;
+    }));
+  }
+
+  diff(cx, item) {
+    if (this.busy) return;
+    cx.spawn(async (cx) => this.work(cx, "Loading changes…", async () => {
+      const result = await this.pkg(["diff", item.name, "--kind", item.kind]);
+      if (!result.files.length) { this.message = "No changes. Use Rescan to refresh old records."; return; }
+      this.preview = { ...result, item, page: 0, lines: result.diff.split("\n") };
+      this.tab = "diff";
+    }));
+  }
+
+  restore(cx) {
+    if (this.busy) return;
+    const p = this.preview;
+    if (!p.confirm) { p.confirm = true; cx.notify(); return; }
+    p.confirm = false;
+    cx.spawn(async (cx) => this.work(cx, "Restoring recorded version…", async () => {
+      await this.pkg(["restore", p.item.name, "--kind", p.item.kind, "--yes", "--expect", p.token]);
+      this.items = (await this.pkg(["list"])).items;
+      this.tab = "installed";
+      this.message = `Restored ${p.item.name} to ${short(p.commit)}. Backup in data/pkg/backup/.`;
+      if (this.outdated[`${p.item.kind}:${p.item.name}`]?.status === "conflict") await this.refresh(cx);
+    }));
+  }
+
+  diffView(t) {
+    const p = this.preview;
+    const start = p.page * 150;
+    const page = (n, cx) => { p.page = n; cx.notify(); };
+    return [
+      h_flex().items_center().gap(8)
+        .child(this.button(t, "back", "Back", (cx) => { this.tab = "installed"; cx.notify(); }))
+        .child(div().flex_1().truncate().child(`${p.item.kind} · ${p.item.name} @ ${short(p.commit)} · ${p.files.length} files`))
+        .when(start > 0, el => el.child(this.button(t, "prev", "Previous", cx => page(p.page - 1, cx))))
+        .when(start + 150 < p.lines.length, el => el.child(this.button(t, "next", "Next", cx => page(p.page + 1, cx))))
+        .when(p.files.length > 0, el => el.child(this.button(t, "restore", p.confirm ? "Confirm restore" : "Restore", cx => this.restore(cx)))),
+      div().text_size(12).text_color(p.confirm ? t.blocked : t.muted).child(p.confirm ?
+        "Replace all listed changes and delete listed additions? A backup will be kept." :
+        "Recorded commit → local files. Restore affects all pages. Ignored files stay in place."),
+      v_flex().id(`patch-${p.page}`).flex_1().min_h(0).overflow_y_scrollbar().font_family("Menlo").text_size(12)
+        .children(p.lines.slice(start, start + 150).map(line => div().flex_none()
+          .text_color(line.startsWith("+") ? t.done : line.startsWith("-") ? t.ansi1 : line.startsWith("@@") ? t.accent : t.foreground)
+          .child(line || " "))),
+    ];
+  }
 
   update(cx, names) {
     cx.spawn(async (cx) => this.work(cx, `Updating ${names.length ? names.join(", ") : "everything"}…`, async () => {
@@ -232,13 +293,14 @@ export default class Pkg extends View {
     const source = item.source ? `${item.source} @ ${short(this.outdated[key]?.installed ?? item.commit)}` :
       item.cloned_from ? `clone of ${item.cloned_from.name} (${item.cloned_from.version})` : "";
     const o = this.outdated[key];
-    const note = st === "update" ? `→ ${short(o.latest)} ${o.date}: ${o.subject}` :
+    const note = st === "error" ? o.reason : st === "update" ? `→ ${short(o.latest)} ${o.date}: ${o.subject}` :
       st === "conflict" ? `conflict in ${o.conflicts.join(", ")}: merge by hand from ${o.conflicts_dir}, then Retry` :
       item.edited?.length ? `edited here since: ${item.edited.join(", ")}` :
       st === "modified" ? `differs from upstream in ${item.modified.join(", ")}` : meaning;
     const actions = [];
     if (st === "update" || st === "conflict") actions.push(this.button(t, `up-${key}`, st === "update" ? "Update" : "Retry", (cx) => this.update(cx, [item.name]), true));
     if (st === "untracked") actions.push(this.button(t, `ad-${key}`, "Adopt", (cx) => this.adopt(cx, [item.name])));
+    if (item.modified?.length || item.edited?.length) actions.push(this.button(t, `diff-${key}`, "Diff", (cx) => this.diff(cx, item)));
     if (item.source) actions.push(this.button(t, `gh-${key}`, "Repo", () => this.openRepo(item.source)));
     if (item.source) actions.push(this.button(t, `rm-${key}`, this.confirmRemove === key ? "Remove?" : "Remove", (cx) => this.remove(cx, item)));
     return h_flex().id(`row-${key}`).px(10).py(6).gap(10).items_center().rounded(7).flex_none().hover((s) => s.bg(t.hover))
@@ -263,15 +325,17 @@ export default class Pkg extends View {
   }
 
   installedView(t) {
+    const errors = this.items.filter(i => this.status(i) === "error").length;
     const updates = this.items.filter((i) => this.status(i) === "update");
     const untracked = this.items.filter((i) => i.status === "untracked");
     return [
       h_flex().gap(8).items_center()
         .child(div().text_size(12).text_color(this.checking ? t.working : t.dim)
-          .child(this.checking ? "Checking for updates…" : updates.length ? `${updates.length} update${updates.length > 1 ? "s" : ""} available` : "Everything is up to date"))
+          .child(this.checking ? "Checking for updates…" : updates.length ? `${updates.length} update${updates.length > 1 ? "s" : ""} available` : errors ? `${errors} checks failed` : "No pending updates"))
         .child(div().flex_1())
         .when(untracked.length > 0, (el) => el.child(this.button(t, "adopt-all", `Adopt ${untracked.length} untracked`, (cx) => this.adopt(cx, untracked.map((i) => i.name)))))
         .when(updates.length > 1, (el) => el.child(this.button(t, "update-all", `Update all (${updates.length})`, (cx) => this.update(cx, []), true)))
+        .child(this.button(t, "rescan", "Rescan", (cx) => this.rescan(cx)))
         .child(this.button(t, "refresh", "Refresh", (cx) => cx.spawn(async (cx) => this.refresh(cx)))),
       v_flex().id("installed-list").flex_1().min_h(0).gap(16).overflow_y_scrollbar()
         .child(this.section(t, "mod", this.items.filter((i) => i.kind === "mod")))
@@ -355,11 +419,12 @@ export default class Pkg extends View {
   render(_cx) {
     const t = theme();
     if (this.bar) return this.barView(t);
-    const body = this.tab === "browse" ? this.browseView(t) : this.tab === "review" ? this.reviewView(t) : this.installedView(t);
+    const body = this.tab === "diff" ? this.diffView(t) : this.tab === "browse" ? this.browseView(t) : this.tab === "review" ? this.reviewView(t) : this.installedView(t);
     return v_flex().id("root").track_focus(this.handle).size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.tab === "review") this.tab = "browse";
+          if (this.tab === "diff") this.tab = "installed";
+          else if (this.tab === "review") this.tab = "browse";
           else if (props()?.overlay) closeOverlay(props().overlay);
           cx.stop_propagation();
           cx.notify();
@@ -368,7 +433,7 @@ export default class Pkg extends View {
       .child(h_flex().gap(6).items_center()
         .child(div().text_size(15).font_semibold().pr(8).child("Packages"))
         .child(this.tabButton(t, "tab-installed", "Installed", this.tab === "installed", (cx) => { this.tab = "installed"; cx.notify(); }))
-        .child(this.tabButton(t, "tab-browse", "Browse", this.tab !== "installed", (cx) => this.browse(cx)))
+        .child(this.tabButton(t, "tab-browse", "Browse", ["browse", "review"].includes(this.tab), (cx) => this.browse(cx)))
         .child(div().flex_1())
         .when(Boolean(props()?.overlay), (el) => el.child(this.button(t, "close", "Close", () => closeOverlay(props().overlay)))))
       .children(body)

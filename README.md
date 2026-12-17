@@ -6,6 +6,41 @@
 
 Herdr app updates itself and its own mods, but anything you add from [herdr.dev/mods](https://herdr.dev/mods) or [herdr.dev/layouts](https://herdr.dev/layouts) is copied into `~/.config/herdr-app` and never touched again. herdr-pkg records where each one came from and the commit you have, tells you when there's an update, and updates it while keeping your own edits.
 
+## HRXWEB fork
+
+The Installed tab shows local changes against the recorded commit. Choose **Diff** for a paged
+unified diff. **Restore** asks for confirmation, backs up the package under `data/pkg/backup/`
+and reverts every listed change, including local additions. A changed preview must be reopened.
+Binary files and files above 512 KiB get a summary. **Rescan** refreshes stored hashes at the
+same commits. Run it once for older records. **Refresh** checks for updates.
+
+```sh
+P=~/.config/herdr-app/mods/pkg/pkg.py
+python3 "$P" rescan
+python3 "$P" diff NAME --kind mod
+python3 "$P" restore NAME --kind mod --yes
+```
+
+For generated files, set `"pkg": {"ignore": ["build/"]}` in a mod's `mod.json` or
+create `~/.config/herdr-app/pkg-ignore.json` with global and per-mod patterns:
+
+```json
+{
+  "*": [".bak-update-*/"],
+  "example": ["bin/local-tool"]
+}
+```
+
+Patterns match case-sensitive paths relative to the mod. A trailing slash covers the directory
+tree, and `*` can span slashes. Only local additions are ignored. Upstream files still take
+part in diffs, restores and three-way merges. A new upstream file colliding with a local file
+still goes through conflict detection.
+
+For dotfiles, version `data/pkg/packages.json` alongside the mods, layouts and ignore rules.
+It contains repository names, commits, paths, hashes and key bindings. Check private repository
+names before sharing it. Keep the rest of `data/pkg/` local, including `local-conflicts.json`.
+The Installed tab reads the registry offline. Getting uncached upstream files needs GitHub access.
+
 ## Mods and layouts
 
 - **Mods** are pieces of your window: a panel, a dialog, a tab, a status-bar block. A mod shows up in whatever layout places it, or opens from a key.
@@ -16,7 +51,7 @@ A package on GitHub can hold either or both. herdr-pkg lists them in separate se
 ## Install
 
 ```sh
-git clone https://github.com/manastalukdar/herdr-pkg
+git clone https://github.com/HRXWEB/herdr-pkg
 python3 herdr-pkg/scripts/install.py
 ```
 

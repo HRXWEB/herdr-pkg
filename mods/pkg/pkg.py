@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """herdr-pkg: a package manager for Herdr app mods and layouts.
 
+  pkg.py diff NAME [--kind mod|layout]     inspect changes at the recorded commit
+  pkg.py restore NAME --yes               back up and undo local changes
+  pkg.py rescan [NAME...]                 refresh recorded local hashes without updating
   pkg.py list                 what's installed: mods and layouts, where each came from, status
   pkg.py adopt [NAME...]      start tracking mods/layouts installed before herdr-pkg
         [--import FILE]       ...using a sources.json ({mods|layouts: {name: {repo, path, commit}}})
@@ -22,6 +25,7 @@ import base64
 import contextlib
 import difflib
 import filecmp
+import fnmatch
 import hashlib
 import json
 import os
@@ -34,6 +38,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 HERDR_APP = os.environ.get("HERDR_APP_HOME") or os.path.expanduser("~/.config/herdr-app")
 # Files Herdr or an installer writes into a mod folder; never part of what's compared.
@@ -59,6 +64,7 @@ class Home:
     def __init__(self, root=HERDR_APP):
         self.root = root
         self.data = os.path.join(root, "data", "pkg")
+        self.registry = Path(self.data, "packages.json")
         try:
             with open(os.path.join(root, "installed.json"), encoding="utf-8") as f:
                 self.shipped = set(json.load(f))
@@ -106,21 +112,54 @@ class Home:
                 out.append(("layout", n[:-5]))
         return out
 
-    # packages.json: {"packages": {"mod:<name>" | "layout:<name>": record}}
+    def patterns(self, kind, name):
+        """Only local additions can be ignored. Upstream files always participate in merges."""
+        if kind != "mod":
+            return []
+        config = Path(self.root, "pkg-ignore.json")
+        rules = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+        try:
+            manifest = json.loads(Path(self.path(kind, name), "mod.json").read_text(encoding="utf-8"))
+            declared = manifest.get("pkg", {}).get("ignore", [])
+        except (OSError, ValueError, AttributeError):
+            declared = []
+        patterns = []
+        for group in (declared, rules.get("*", []), rules.get(name, [])):
+            if not isinstance(group, list) or not all(isinstance(x, str) for x in group):
+                raise ValueError(f"Invalid ignore patterns for {name}")
+            patterns.extend(group)
+        return patterns
+
     def load(self):
         try:
-            with open(os.path.join(self.data, "packages.json"), encoding="utf-8") as f:
-                return json.load(f).get("packages", {})
-        except (OSError, ValueError):
+            packages = json.loads(self.registry.read_text(encoding="utf-8"))["packages"]
+        except FileNotFoundError:
             return {}
+        conflicts = Path(self.data, "local-conflicts.json")
+        if conflicts.exists():
+            for key, state in json.loads(conflicts.read_text(encoding="utf-8")).items():
+                rec = packages.get(key)
+                if rec and rec["commit"] == state["base"]:
+                    rec["conflict"] = state["conflict"]
+        for rec in packages.values():
+            if "conflict" in rec:
+                rec["conflict"]["dir"] = os.path.join(self.data, "conflicts", rec["name"])
+        return packages
 
     def save(self, packages):
         os.makedirs(self.data, exist_ok=True)
-        tmp = os.path.join(self.data, "packages.json.tmp")
-        with open(tmp, "w") as f:
-            json.dump({"packages": packages}, f, indent=2, sort_keys=True)
+        # Keep machine-local merge paths out of a registry shared through dotfiles.
+        records = {key: {k: v for k, v in rec.items() if k != "conflict"} for key, rec in packages.items()}
+        conflicts = {key: {"base": r["commit"], "conflict": r["conflict"]}
+                     for key, r in packages.items() if "conflict" in r}
+        state = Path(self.data, "local-conflicts.json")
+        if conflicts or state.exists():
+            state.write_text(json.dumps(conflicts), encoding="utf-8")
+        tmp = self.registry.with_suffix(".json.tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump({"packages": records}, f, indent=2, sort_keys=True)
             f.write("\n")
-        os.replace(tmp, os.path.join(self.data, "packages.json"))
+        os.replace(tmp, self.registry)
         with contextlib.suppress(OSError):
             os.remove(os.path.join(self.data, "outdated.json"))  # what's tracked changed: check again
 
@@ -215,6 +254,8 @@ class GitHub:
         """{path: blob sha} of every file in the repo at that commit."""
         def fetch():
             t = self._get(f"repos/{repo}/git/trees/{commit}?recursive=1")
+            if t.get("truncated"):
+                raise LookupError(f"Incomplete tree for {repo}@{commit}")
             return {e["path"]: e["sha"] for e in t["tree"] if e["type"] == "blob"}
         return self._cached(f"trees/{commit}.json", None, fetch)
 
@@ -368,7 +409,25 @@ def compare(local, upstream):
     return (1 - len(differ) / len(keys) if keys else 0.0), differ
 
 
-def locate(gh, repo, kind, name, local, path=None, read=None):
+def visible(local, base, patterns):
+    def matches(rel):
+        for pat in patterns:
+            glob = pat.lstrip("/")
+            if fnmatch.fnmatchcase(rel, glob + "*" if glob.endswith("/") else glob):
+                return True
+        return False
+    return {k: v for k, v in local.items() if k in base or not matches(k)}
+
+
+def snapshot(home, rec, base):
+    """Store just the upstream hashes that differ, so list can compare offline."""
+    key = rec["kind"], rec["name"]
+    local = visible(home.files(*key), base, home.patterns(*key))
+    changed = compare(local, base)[1]
+    rec.update(files=local, modified=changed, original={k: base.get(k) for k in changed})
+
+
+def locate(gh, repo, kind, name, local, path=None, read=None, patterns=()):
     """Find the commit of `repo` this local copy came from.
 
     Walks the commits that changed the package's path, newest first, and returns the first one
@@ -386,7 +445,7 @@ def locate(gh, repo, kind, name, local, path=None, read=None):
         upstream = files_at(gh.tree(repo, sha), kind, path)
         if not upstream:
             continue
-        score, differ = compare(local, upstream)
+        score, differ = compare(visible(local, upstream, patterns), upstream)
         cand = {"source": repo, "path": path, "commit": sha, "date": date, "subject": subject,
                 "score": round(score, 3), "modified": differ, "_up": upstream}
         if not differ:
@@ -407,9 +466,7 @@ def locate(gh, repo, kind, name, local, path=None, read=None):
                     total += difflib.SequenceMatcher(None, mine, theirs, autojunk=False).ratio()
             return total
         tied.sort(key=lines_in_common, reverse=True)  # stable: newest wins a tie
-    best = dict(tied[0])
-    best.pop("_up")
-    return best
+    return tied[0]
 
 
 def similarity(repo, name):
@@ -422,9 +479,10 @@ def similarity(repo, name):
 # ---------------------------------------------------------------- commands
 
 def record_for(home, kind, name, found):
-    return {"kind": kind, "name": name, "source": found["source"], "path": found["path"],
-            "commit": found["commit"], "modified": found["modified"], "files": home.files(kind, name),
-            "adopted": True, "at": time.strftime("%Y-%m-%d")}
+    rec = {"kind": kind, "name": name, "source": found["source"], "path": found["path"],
+           "commit": found["commit"], "adopted": True, "at": time.strftime("%Y-%m-%d")}
+    snapshot(home, rec, found["_up"])
+    return rec
 
 
 def classify(home, packages, kind, name):
@@ -434,12 +492,22 @@ def classify(home, packages, kind, name):
     item = {"kind": kind, "name": name}
     if rec:
         item.update(source=rec["source"], path=rec["path"], commit=rec["commit"], status="tracked")
-        if rec.get("modified"):
-            item.update(status="modified", modified=rec["modified"])
-        now = home.files(kind, name)
-        edited = sorted(k for k in set(now) | set(rec.get("files", {})) if now.get(k) != rec.get("files", {}).get(k))
-        if edited:
-            item["edited"] = edited
+        installed = rec["files"]
+        base = dict(installed)
+        for rel, sha in rec.get("original", {}).items():
+            if sha is None:
+                base.pop(rel, None)
+            else:
+                base[rel] = sha
+        now = visible(home.files(kind, name), base, home.patterns(kind, name))
+        edited = compare(now, installed)[1]
+        changed = compare(now, base)[1]
+        if rec.get("modified") and "original" not in rec:  # legacy record until rescan
+            changed = sorted(set(changed) | set(rec["modified"]))
+        if changed:
+            item.update(status="modified", modified=changed)
+            if edited:
+                item["edited"] = edited
         return item
     origin = home.cloned_from(kind, name)
     if origin:
@@ -484,10 +552,10 @@ def cmd_adopt(home, args, gh):
                 hint = None
                 if sub:
                     hint = f"{sub}/mods/{name}" if kind == "mod" else f"{sub}/layouts/{name}.json"
-                found = locate(gh, repo, kind, name, local, hint, read)
+                found = locate(gh, repo, kind, name, local, hint, read, home.patterns(kind, name))
             elif (kind, name) in imported:
                 e = imported[(kind, name)]
-                found = locate(gh, e["repo"], kind, name, local, e["path"], read)
+                found = locate(gh, e["repo"], kind, name, local, e["path"], read, home.patterns(kind, name))
             else:
                 if index is None:
                     index = gh.index()
@@ -495,7 +563,7 @@ def cmd_adopt(home, args, gh):
                                key=lambda c: (-similarity(c[0], name), -c[2]))
                 for repo, path, _ in cands:
                     try:
-                        cand = locate(gh, repo, kind, name, local, path, read)
+                        cand = locate(gh, repo, kind, name, local, path, read, home.patterns(kind, name))
                     except LookupError:
                         continue
                     if cand and (found is None or cand["score"] > found["score"]):
@@ -544,12 +612,13 @@ def rebase(home, gh, rec):
     changed outside pkg (e.g. by the mod's own installer). A local edit matches no commit and keeps
     the recorded base, so it still merges. True when `rec` moved."""
     now = home.files(rec["kind"], rec["name"])
-    if now == rec.get("files"):
+    if visible(now, rec["files"], home.patterns(rec["kind"], rec["name"])) == rec["files"]:
         return False
-    found = locate(gh, rec["source"], rec["kind"], rec["name"], now, path=rec["path"])
+    found = locate(gh, rec["source"], rec["kind"], rec["name"], now, path=rec["path"], patterns=home.patterns(rec["kind"], rec["name"]))
     if not found or found["modified"] or found["commit"] == rec["commit"]:
         return False
-    rec.update(commit=found["commit"], files=now, modified=[])
+    rec["commit"] = found["commit"]
+    snapshot(home, rec, found["_up"])
     return True
 
 
@@ -657,7 +726,7 @@ def apply_files(home, kind, name, writes, fresh=False):
     mods/, where Herdr would load it) and `herdr-app check`ed there; only a passing one is copied
     in, in place (see sync_into), after a backup. Returns (ok, check output)."""
     dest = home.path(kind, name)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()}"
     backup = os.path.join(home.data, "backup", f"{kind}-{name}-{stamp}")
     os.makedirs(os.path.dirname(backup), exist_ok=True)
     if kind == "layout":
@@ -738,8 +807,8 @@ def cmd_update(home, args, gh):
             continue
         theirs = files_at(up.tree(rec["source"], latest), rec["kind"], rec["path"])
         rec.pop("conflict", None)
-        rec.update(commit=latest, files=home.files(rec["kind"], rec["name"]),
-                   modified=compare(home.files(rec["kind"], rec["name"]), theirs)[1], at=time.strftime("%Y-%m-%d"))
+        rec.update(commit=latest, at=time.strftime("%Y-%m-%d"))
+        snapshot(home, rec, theirs)
         out.append({**item, "status": "updated", "files": sorted(writes)})
         home.log("update", kind=rec["kind"], name=rec["name"], source=rec["source"], to=latest, merged=merged)
     if not args.dry_run:
@@ -892,6 +961,97 @@ def tracked(packages, args):
     if len(hits) > 1:
         return {"ok": False, "reason": f"{args.name} is both a mod and a layout: add --kind"}
     return hits[0]
+
+
+def baseline(gh, rec):
+    base = files_at(gh.tree(rec["source"], rec["commit"]), rec["kind"], rec["path"])
+    if not base:
+        raise LookupError("Package absent at recorded commit")
+    return base
+
+
+def rescan(home, gh, args):
+    before = home.registry.read_bytes() if home.registry.exists() else None
+    packages = home.load()
+    rows = []
+    for rec in packages.values():
+        if args.names and rec["name"] not in args.names:
+            continue
+        key = rec["kind"], rec["name"]
+        if not os.path.exists(home.path(*key)):
+            continue
+        try:
+            snapshot(home, rec, baseline(upstream(gh, rec), rec))
+            rows.append({"name": rec["name"], "kind": rec["kind"], "modified": rec["modified"]})
+        except LookupError as exc:
+            rows.append({"name": rec["name"], "kind": rec["kind"], "reason": str(exc)})
+    if rows:
+        if home.registry.read_bytes() != before:
+            return {"ok": False, "reason": "Registry changed during scan. Retry."}
+        home.save(packages)
+    return {"ok": all("reason" not in row for row in rows), "items": rows}
+
+
+def render_diff(rel, before, after):
+    label = "Added" if before is None else "Deleted" if after is None else "Changed"
+    header = f"{label}  {rel}\n"
+    a, b = before or b"", after or b""
+    if max(len(a), len(b)) > 512 * 1024 or b"\0" in a or b"\0" in b:
+        return header + f"Binary or large file ({len(a)} -> {len(b)} bytes)\n"
+    try:
+        old, new = (data.decode("utf-8").splitlines(True) for data in (a, b))
+    except UnicodeDecodeError:
+        return header + "Binary file\n"
+    lines = difflib.unified_diff(old, new, "a/" + rel, "b/" + rel)
+    return header + "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+
+
+def changes(home, gh, args):
+    packages = home.load()
+    rec = tracked(packages, args)
+    if "ok" in rec:
+        return rec
+    kind, name = rec["kind"], rec["name"]
+    dest = Path(home.path(kind, name))
+    if not name or name in (".", "..") or "/" in name or "\\" in name or os.path.splitdrive(name)[0]:
+        raise ValueError("Invalid package name")
+    if not dest.exists() or dest.is_symlink() or (kind == "mod" and any(p.is_symlink() for p in dest.rglob("*"))):
+        return {"ok": False, "reason": "Package missing or contains symbolic links"}
+    up = upstream(gh, rec)
+    base = baseline(up, rec)
+    def current():
+        return visible(home.files(kind, name), base, home.patterns(kind, name))
+    local = current()
+    paths = compare(local, base)[1]
+    token = blob_sha(json.dumps([kind, name, rec["commit"], base, local], sort_keys=True).encode())
+    result = {"ok": True, "commit": rec["commit"], "files": paths, "token": token}
+    restore = args.command == "restore"
+    if restore and (not args.yes or (args.expect and token != args.expect)):
+        return {"ok": False, "reason": "Review the current diff first and confirm with --yes."}
+    writes, chunks = {}, []
+    for rel in paths:
+        if any(part in ("", ".", "..") for part in rel.split("/")) or "\\" in rel or os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
+            raise ValueError("Invalid relative path")
+        data = up.blob(rec["source"], base[rel]) if rel in base else None
+        if data is not None and blob_sha(data) != base[rel]:
+            raise ValueError(f"Blob mismatch for {rel}")
+        writes[rel] = data
+        if not restore:
+            after = read_local(home, kind, name, rel) if rel in local else None
+            chunks.append(render_diff(rel, data, after))
+    if not restore:
+        return dict(result, diff="\n".join(chunks))
+    if current() != local or home.load() != packages:
+        return {"ok": False, "reason": "Files changed. Reopen Diff before restoring."}
+    if writes:
+        ok, why = apply_files(home, kind, name, writes)
+        if not ok:
+            return {"ok": False, "reason": why}
+    snapshot(home, rec, base)
+    rec.pop("conflict", None)
+    home.save(packages)
+    home.log("restore", kind=kind, name=name, commit=rec["commit"], files=paths)
+    return result
 
 
 def cmd_pin(home, args, gh):
@@ -1057,6 +1217,14 @@ def main(argv=None, home=None, gh=None):
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    sub.add_parser("rescan").add_argument("names", nargs="*")
+    for action in ("diff", "restore"):
+        parser = sub.add_parser(action)
+        parser.add_argument("name")
+        parser.add_argument("--kind", choices=["mod", "layout"])
+        if action == "restore":
+            parser.add_argument("--yes", action="store_true")
+            parser.add_argument("--expect")
     a = sub.add_parser("adopt")
     a.add_argument("names", nargs="*")
     a.add_argument("--import", dest="import_file")
@@ -1089,6 +1257,23 @@ def main(argv=None, home=None, gh=None):
     if args.command == "adopt" and args.source and len(args.names) != 1:
         ap.error("--from needs exactly one NAME")
     gh = gh or GitHub(os.path.join(home.data, "cache"))
+    if args.command in ("diff", "restore", "rescan"):
+        try:
+            result = rescan(home, gh, args) if args.command == "rescan" else changes(home, gh, args)
+        except (LookupError, OSError, ValueError) as exc:
+            result = {"ok": False, "reason": str(exc)}
+        if args.json:
+            print(json.dumps(result))
+        elif "reason" in result:
+            print(result["reason"], file=sys.stderr)
+        elif args.command == "diff":
+            print(result["diff"] or "No changes.")
+        elif args.command == "restore":
+            print(f"Restored {len(result['files'])} files at {result['commit'][:7]}.")
+        else:
+            for row in result["items"]:
+                print(row["kind"], row["name"], row.get("reason") or ", ".join(row["modified"]) or "clean")
+        return 0 if result["ok"] else 1
     result = {"list": lambda: cmd_list(home, args), "adopt": lambda: cmd_adopt(home, args, gh),
               "outdated": lambda: cmd_outdated(home, args, gh), "update": lambda: cmd_update(home, args, gh),
               "install": lambda: cmd_install(home, args, gh), "remove": lambda: cmd_remove(home, args),

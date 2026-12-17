@@ -125,6 +125,64 @@ class PkgTest(unittest.TestCase):
             pkg.main(["--json", *argv], home=self.home, gh=self.gh)
         return json.loads(out.getvalue())
 
+    def test_ignore_only_untracked_and_restore_with_preview(self):
+        self.install("stats", "v3")
+        d = os.path.join(self.home_dir, "mods", "stats")
+        write(os.path.join(self.home_dir, "pkg-ignore.json"),
+              json.dumps({"*": [".bak-*/"], "stats": ["bin/", "main.js"]}))
+        write(os.path.join(d, "bin", "tool"), "local")
+        write(os.path.join(d, ".bak-1", "file"), "local")
+        self.assertEqual(self.run_cmd("adopt")["adopted"][0]["modified"], [])
+        write(os.path.join(d, "main.js"), "mine\n")
+        write(os.path.join(d, "extra"), "local")
+        preview = self.run_cmd("diff", "stats")
+        self.assertEqual(preview["files"], ["extra", "main.js"])
+        self.assertIn("+mine", preview["diff"])
+        self.assertEqual(self.run_cmd("list")["items"][0]["modified"], preview["files"])
+        self.assertFalse(self.run_cmd("restore", "stats")["ok"])
+        write(os.path.join(d, "extra"), "newer")
+        self.assertFalse(self.run_cmd("restore", "stats", "--yes", "--expect", preview["token"])["ok"])
+        self.assertTrue(self.run_cmd("restore", "stats", "--yes")["ok"])
+        self.assertEqual(self.run_cmd("diff", "stats")["files"], [])
+        self.assertTrue(os.path.exists(os.path.join(d, "bin", "tool")))
+        self.assertTrue(os.path.exists(os.path.join(d, ".bak-1", "file")))
+        self.assertFalse(os.path.exists(os.path.join(d, "extra")))
+        self.assertEqual(len(os.listdir(os.path.join(self.home.data, "backup"))), 1)
+
+    def test_manifest_and_rescan(self):
+        self.install("stats", "v3")
+        self.run_cmd("adopt")
+        d = os.path.join(self.home_dir, "mods", "stats")
+        write(os.path.join(d, "mod.json"), '{"pkg":{"ignore":["cache/"]}}')
+        write(os.path.join(d, "cache", "data"), "generated")
+        self.assertEqual(self.run_cmd("rescan", "stats")["items"][0]["modified"], ["mod.json"])
+        self.install("stats", "v3")
+        self.assertEqual(self.run_cmd("list")["items"][0]["modified"], ["cache/data"])
+        os.remove(os.path.join(d, "cache", "data"))
+        self.assertEqual(self.run_cmd("list")["items"][0]["status"], "tracked")
+        self.assertEqual(self.run_cmd("rescan")["items"][0]["modified"], [])
+
+    def test_layout_diff_restore_and_portable_home(self):
+        layout = os.path.join(self.home_dir, "layouts", "board.json")
+        write(layout, '{"id":"root"}\n')
+        self.run_cmd("adopt")
+        other = os.path.join(self.tmp.name, "other")
+        write(os.path.join(other, "data", "pkg", "packages.json"), self.home.registry.read_text())
+        self.home = pkg.Home(other)
+        layout = os.path.join(other, "layouts", "board.json")
+        write(layout, '{"id":"custom"}\n')
+        self.assertIn("custom", self.run_cmd("diff", "board", "--kind", "layout")["diff"])
+        self.assertTrue(self.run_cmd("restore", "board", "--kind", "layout", "--yes")["ok"])
+        self.assertEqual(self.run_cmd("list")["items"][0]["source"], "o/examples")
+        self.assertTrue(self.home.registry.is_file())
+
+    def test_restore_invalid_mod_leaves_local_untouched(self):
+        self.install("stats", "v3", "local")
+        self.run_cmd("adopt")
+        self.check_ok = False
+        self.assertFalse(self.run_cmd("restore", "stats", "--yes")["ok"])
+        self.assertIn("local", self.run_cmd("diff", "stats")["diff"])
+
     def test_blob_sha_matches_git(self):
         p = os.path.join(self.up, "README.md")
         with open(p, "rb") as f:
