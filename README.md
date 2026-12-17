@@ -1,125 +1,151 @@
 # herdr-pkg
 
-**A package manager for [Herdr](https://herdr.dev) app mods and layouts: install, update and remove them, like `herdr plugin` does for the Herdr TUI. It also takes over the mods and layouts you installed before it.**
+Install, update and remove [Herdr desktop](https://herdr.dev) mods and layouts. Pick up packages you installed by hand, see what you changed and keep those edits when you update.
 
-![The Packages dialog: installed mods and layouts in their own sections, each with its source, the commit installed and its status](preview.png)
+![Installed packages grouped by Mods and Layouts. Modified rows have a Diff button next to Repo and Remove.](preview.png)
 
-Herdr app updates itself and its own mods, but anything you add from [herdr.dev/mods](https://herdr.dev/mods) or [herdr.dev/layouts](https://herdr.dev/layouts) is copied into `~/.config/herdr-app` and never touched again. herdr-pkg records where each one came from and the commit you have, tells you when there's an update, and updates it while keeping your own edits.
+## Mods and layouts
 
-## HRXWEB fork
+A **mod** adds a piece of the window, such as a file editor, a dialog or a status bar. A **layout** arranges those pieces. Switch layouts with **Ctrl+Shift+L**.
 
-The Installed tab shows local changes against the recorded commit. Choose **Diff** for a paged
-unified diff. **Restore** asks for confirmation, backs up the package under `data/pkg/backup/`
-and reverts every listed change, including local additions. A changed preview must be reopened.
-Binary files and files above 512 KiB get a summary. **Rescan** refreshes stored hashes at the
-same commits. Run it once for older records. **Refresh** checks for updates.
+One GitHub repository can contain both. The Installed tab lists them separately so you can see, for example, whether you changed the Office mod, the Office layout or both.
+
+## Install
+
+You need Herdr desktop, Python 3.8+ and Git. On Windows, use `py -3` or `python` in place of `python3`. Signing in with [GitHub CLI](https://cli.github.com/) or setting `GITHUB_TOKEN` helps avoid anonymous API limits.
+
+```sh
+git clone https://github.com/HRXWEB/herdr-pkg
+cd herdr-pkg
+python3 scripts/install.py
+```
+
+Open **Packages** with **Alt+Shift+P**. If that shortcut is taken, the installer leaves it alone. Bind another key to `mod.open:pkg` in `keys.json`.
+
+The installer copies `mods/pkg` into your Herdr home and looks for the repositories behind your existing mods and layouts. It runs `herdr-app check` first when available.
+
+| Installer option | Effect |
+| --- | --- |
+| `--no-adopt` | Skip matching existing packages during installation. |
+| `--bar LAYOUT` | Add an update counter beside `workspace-status` in a custom layout after installation. Clone a built-in layout first. |
+| `--update` | Refresh the manager from the current checkout. |
+| `--uninstall` | Remove the manager, shortcut and status blocks. Keep the records in `data/pkg/`. |
+
+## Use it
+
+### Installed
+
+Each tracked row shows the source repository, recorded commit and status. **Repo** opens the source on GitHub. For an untracked package, choose **Adopt** to look for a matching repository. Personal copies and clones of built-in packages stay under your control.
+
+| Action | When to use it |
+| --- | --- |
+| **Refresh** | Check GitHub for new versions. The installed list appears while the check runs. |
+| **Rescan** | Recalculate local changes against the same commits after changing ignore rules or upgrading from older records. |
+| **Update** | Merge an upstream version into your copy. **Update all** handles several packages together. |
+| **Diff** | Inspect the changes between the recorded commit and your local files. |
+| **Remove** | Click twice to confirm. A copy stays in `data/pkg/removed/`. |
+
+### Review and restore local changes
+
+In the example below, the Power Tools layout has one extra link handler. The added line puts `html-browser-links` ahead of `editor-links`. Choose **Back** to keep it. An update will try to merge the change.
+
+![Diff for the Power Tools layout showing the added html-browser-links entry and the Restore button.](diff.png)
+
+**Restore** returns the package to the recorded commit. Review every page before confirming. Restore replaces edited files, brings back deleted files and removes listed local additions across **all pages**. Ignored files stay in place. The previous copy goes to `data/pkg/backup/`.
+
+If files change after you open the preview, reopen **Diff** before confirming. Binary files and files over 512 KiB get a summary.
+
+### Browse and install
+
+Search [community mods](https://herdr.dev/mods) and [layouts](https://herdr.dev/layouts) by name or description. **Review** lists the files, key bindings, shortcut conflicts and code that may run programs, access the network or write files. The scan uses text matching and can miss behavior. Review the source before installing.
+
+An existing package with the same name blocks installation. If a repository offers a single mod, you can review it under another name. Updates remember that name and adjust the mod's internal paths, layout references and key bindings.
+
+## Command line
 
 ```sh
 P=~/.config/herdr-app/mods/pkg/pkg.py
-python3 "$P" rescan
-python3 "$P" diff NAME --kind mod
-python3 "$P" restore NAME --kind mod --yes
+python3 "$P" list
+python3 "$P" outdated
+python3 "$P" diff herdr-powertools --kind layout
 ```
 
-### Ignoring local mod files
+Use `--kind mod` or `--kind layout` to distinguish packages with the same name on commands that accept it. For machine-readable output, put `--json` **before** the command, as in `python3 "$P" --json list`.
 
-Three layers contribute patterns. No upstream Git ignore files are fetched.
+| Command | What it does |
+| --- | --- |
+| `browse [QUERY]` | Search the package index. |
+| `install OWNER/REPO[/FOLDER] [--ref REF] [--as NAME]` | Preview the installation. Add `--yes` to install. |
+| `adopt [NAME...] [--from OWNER/REPO]` | Match existing packages. Use `--from` with one name to specify a repository. |
+| `list` | Show installed mods and layouts with their local status. |
+| `outdated [--cached SECONDS]` | Check for upstream changes, optionally reusing a recent result. |
+| `rescan [NAME...]` | Refresh recorded file hashes without changing versions. |
+| `diff NAME [--kind KIND]` | Print a unified diff against the recorded commit. |
+| `restore NAME [--kind KIND] --yes` | Back up the package and discard its local changes. |
+| `update [NAME...] [--dry-run]` | Update selected packages or all tracked packages. Use `--dry-run` to preview. |
+| `pin NAME [REF] [--kind KIND]` | Pin a commit or tag, follow a branch, or keep the installed commit if no ref is given. |
+| `unpin NAME [--kind KIND]` | Follow the default branch again. |
+| `remove NAME [--kind KIND]` | Move a tracked package to `data/pkg/removed/`. |
 
-1. `mods/pkg/default-ignore.json` ships with this fork. It covers the Branch PR and Branch Issue helpers and Skillshare update backups.
-2. A mod can ship `mods/<name>/ignore.json` as a JSON array, for example `["build/", "*.log"]`. A local-only rule file is also ignored. Changes to a rule file shipped upstream are tracked.
-3. Optionally create `~/.config/herdr-app/pkg-ignore.json` to add global or per-mod rules using the same format as the defaults:
+## Ignore generated files
+
+For a personal rule, create `~/.config/herdr-app/pkg-ignore.json`. In this example, all mods ignore local log files and only the `example` mod ignores its helper executable.
 
 ```json
 {
-  "*": [".bak-update-*/"],
+  "*": ["*.log"],
   "example": ["bin/local-tool"]
 }
 ```
 
-A layout tracks only `layouts/<name>.json`. Its neighboring files are outside the comparison.
-The layout file always participates in comparisons. Each mod it references uses its own rules.
+herdr-pkg combines three sources of rules, all relative to your Herdr home.
 
-Patterns match case-sensitive paths relative to the mod. A trailing slash covers the directory
-tree, and `*` can span slashes. Only local additions are ignored. Upstream files still take
-part in diffs, restores and three-way merges. A new upstream file colliding with a local file
-still goes through conflict detection.
+| File | Scope |
+| --- | --- |
+| `mods/pkg/default-ignore.json` | Bundled rules for the Branch PR and Branch Issue helpers and Skillshare update backups. |
+| `mods/<name>/ignore.json` | A single mod's patterns, written as a JSON array such as `["build/", "*.log"]`. |
+| `pkg-ignore.json` | Optional user rules for all mods or individual names. |
 
-For dotfiles, version `data/pkg/packages.json` alongside the mods, layouts and ignore rules.
-It contains repository names, commits, paths, hashes and key bindings. Check private repository
-names before sharing it. Keep the rest of `data/pkg/` local, including `local-conflicts.json`.
-The Installed tab reads the registry offline. Getting uncached upstream files needs GitHub access.
+Patterns match case-sensitive paths relative to the mod directory. A trailing slash covers the whole directory tree. `*` can span slashes. The manager reads these files directly and does not fetch upstream `.gitignore` files.
 
-## Mods and layouts
+**Only local additions can be ignored.** A locally added `ignore.json` is itself ignored. If the repository ships that file, edits to it remain visible. An upstream addition that collides with an ignored local file still goes through conflict detection.
 
-- **Mods** are pieces of your window: a panel, a dialog, a tab, a status-bar block. A mod shows up in whatever layout places it, or opens from a key.
-- **Layouts** are whole-window arrangements of blocks. You use one at a time and switch with `ctrl-shift-l`.
-
-A package on GitHub can hold either or both. herdr-pkg lists them in separate sections.
-
-## Install
-
-```sh
-git clone https://github.com/HRXWEB/herdr-pkg
-python3 herdr-pkg/scripts/install.py
-```
-
-It copies `mods/pkg` (after `herdr-app check`), binds **Alt+Shift+P** to the Packages dialog (unless that key is already yours), and runs `pkg.py adopt` once to match what you already have to its repos. It then offers the optional status-bar block for your own layouts that have a status bar: `install.py --bar LAYOUT` puts it next to that layout's `workspace-status` (Herdr's own layouts are rewritten on every start, so clone one first). `--no-adopt` skips adopting; `--uninstall` takes the mod, the key and the block out again (what it tracks in `data/pkg/` stays). After that it updates itself: `pkg.py update pkg`.
-
-Needs Python 3.8+ (standard library only) and `git`. With [`gh`](https://cli.github.com) logged in it uses your GitHub API quota (5,000 calls an hour); without it, the anonymous API (60 an hour; `GITHUB_TOKEN` raises that). Tested on Linux (Fedora 44, Herdr app 0.1.11); CI runs the tests on Linux, macOS and Windows, but the dialog itself is only tried on Linux. On Windows the dialog runs `py -3`, else `python`; use the same in place of `python3` below. A "tried it on my machine" report is welcome ([issues](../../issues)).
-
-## Use it
-
-**Alt+Shift+P** opens the Packages dialog:
-
-- **Installed**: your mods and layouts, each with where it came from, the commit installed and a status: up to date, update (with the newest commit's message), modified (differs from upstream here), clone (a copy of one of Herdr's own, which only you maintain), personal, or untracked. Buttons per row: Update, Adopt, Repo, Remove (click twice). Update all and Adopt all at the top.
-- **Browse**: every package herdr.dev lists (GitHub topics `herdr-mod` and `herdr-layout`), one row per package with its mods and layouts named, searchable. Review shows what a package adds, what its code does (runs programs, uses the network, reads or writes files), the keys it binds and any it can't because you use them; Install installs it. When its one mod has a name you already use, Review as `<name>-2` offers it under that name.
-
-Everything the dialog does is also a command:
-
-```sh
-P=~/.config/herdr-app/mods/pkg/pkg.py
-python3 $P list                                   # what's installed, mods and layouts apart
-python3 $P outdated [--cached SECONDS]            # which have updates (changes nothing)
-python3 $P update [NAME...]                       # update; your local edits are merged in
-python3 $P install OWNER/REPO[/FOLDER] [--ref REF] [--yes]  # review, then install with --yes
-      ... [--as NAME]                             # its one mod under another name
-python3 $P pin NAME [REF]                         # stay on REF (a tag or sha; default: the installed commit)
-python3 $P unpin NAME                             # follow the default branch again
-python3 $P remove NAME [--kind mod|layout]        # a copy goes to data/pkg/removed/
-python3 $P adopt [NAME...] [--from OWNER/REPO]    # track things installed before herdr-pkg
-python3 $P browse [QUERY]                         # herdr.dev's packages
-```
-
-Add `--json` for output a script (or the dialog) can read.
-
-`install --ref BRANCH` (or `pin NAME BRANCH`) follows that branch instead of the default one. A tag or sha pins: `update` moves to it once and then leaves it alone, and `outdated` says **pinned**.
-
-| `herdr plugin` (TUI) | herdr-pkg (app) |
-|---|---|
-| `install owner/repo[/subdir] [--ref]` | `install owner/repo[/folder] [--ref] [--yes]` |
-| `update [plugin…]` | `update [name…]` |
-| `list` | `list` |
-| `uninstall` | `remove` |
-| `link` / `unlink` | not yet ([issues](../../issues)) |
-| `enable` / `disable` | none: a mod is on when a layout or key uses it |
-| none | `adopt`, `outdated`, `browse` |
+A layout tracks only `layouts/<name>.json`. Neighboring images and backups are outside the comparison. Each mod the layout uses has its own rules.
 
 ## How it works
 
-- **Records.** `~/.config/herdr-app/data/pkg/packages.json` holds one record per mod or layout: the repo, the folder in it, the commit installed, the git blob hash of every file as installed, and the keys it bound. `log.jsonl` next to it lists every install, update, adopt and remove.
-- **Adopting** (things installed before herdr-pkg). It hashes your files the way git does and compares them with the repos herdr.dev lists that have a package of that name (one tree per repo, fetched eight at a time and cached for a day), walking back through the commits that changed that folder until the files match. No match on every file means you changed it: it's recorded on the commit closest to your copy (most files equal, then most lines in common), marked modified, so updates merge into your changes rather than replace them. Copies of Herdr's own mods that nobody published are listed as clones and left alone. A repo herdr.dev doesn't list: `adopt NAME --from OWNER/REPO`.
-- **Updating.** Each file is merged three ways with `git merge-file`: the installed commit's version, yours, and the new one. Files you didn't touch take upstream's; files only you changed stay yours; files both changed merge, and if that conflicts nothing is written: the merged files with conflict markers go to `data/pkg/conflicts/<name>/`. The row shows **conflict** until upstream moves on or a retry succeeds. A copy changed outside pkg (say, by a mod's own installer) that equals some upstream commit is re-based onto that commit first, so it doesn't conflict with itself. The new version is built in `data/pkg/stage/` and checked with `herdr-app check` there; only a passing one is copied into the mod's folder, file by file (a copy of the old one goes to `data/pkg/backup/`). It writes inside the folder rather than replacing it, because Herdr's hot reload keeps watching the folder it started with: a replaced folder keeps running the old code until the layout restarts. Files Herdr generates (`*.d.ts`, `jsconfig.json`) and an installer's `runtime.json` are left out of every comparison.
-- **Installing** never overwrites: a mod or layout name you already have stops it. `--as NAME` installs a package's one mod under another name, renamed the way AGENTS.md says: its folder, its own `mods/<name>/` paths, the `"mod": "<name>"` in the package's layouts, and `mod.open:<name>` in its keys. The record keeps both names, and updates rewrite upstream's files the same way before comparing and merging, so a renamed mod updates like any other. It shows the scan first; the scan is a text match, so it can over-report, and it can't prove a package is safe.
-- **Background work is opt-in.** Without the status-bar block, it checks for updates only when you open the dialog (or run `outdated`). With it, the block checks once a day (`outdated --cached 86400`: the last result while it's under a day old, the network after that, again whenever what's tracked changes) and shows **↑ N** (red with a conflict); a click opens the dialog.
+### Adoption and updates
+
+Adopt compares Git blob hashes with the history of matching packages. If there is no exact match, it chooses the commit with the most matching files, using matching lines to break ties. The remaining differences appear as **modified**.
+
+Updates compare the recorded commit, your copy and the incoming version. Files changed on one side take that side's changes. When both sides edit the same file, herdr-pkg uses `git merge-file`. If another installer already moved your copy to an exact upstream version, the manager can recognize that commit before merging.
+
+On conflict, your installed copy stays in place. Inspect the files in `data/pkg/conflicts/<name>/`, resolve the changes in your working copy and choose **Retry**. The manager stages mod updates under `data/pkg/stage/`, checks them with `herdr-app check` when available and copies them into the existing folder so Herdr can reload them.
+
+The optional status block shows **↑ N** for pending updates and turns red on conflicts. It reuses the last check for up to a day. Click it to open Packages.
+
+### Sync with dotfiles
+
+Track `data/pkg/packages.json` alongside your mods, layouts, key bindings and optional ignore rules. The registry stores repository names, paths, commits, hashes and assigned keys. It lets another machine display **Repo** and compare local files without repeating adoption. Review private repository names before publishing your dotfiles.
+
+Keep the rest of `data/pkg/` local, including caches, backups, logs and conflict state. If your Herdr directory already ignores `/data/*`, add these lines after that rule in its `.gitignore`:
+
+```gitignore
+!/data/pkg/
+/data/pkg/*
+!/data/pkg/packages.json
+```
+
+The installed list works offline. Fetching uncached upstream files and checking for new versions require GitHub access.
 
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests     # against local git repos standing in for GitHub
+python3 -m unittest discover -s tests
 herdr-app check mods/pkg
 ```
 
-`pkg.py` is the whole package manager and its CLI; `main.js` is the dialog, which runs `pkg.py --json` and shows the result. The full spec is in [RECIPE.md](RECIPE.md).
+The tests use temporary Git repositories. [pkg.py](mods/pkg/pkg.py) implements the CLI. [main.js](mods/pkg/main.js) runs it with `--json` and renders the dialog. See [RECIPE.md](RECIPE.md) for the package structure.
 
 ## Credits
 
