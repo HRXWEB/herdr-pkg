@@ -308,6 +308,74 @@ class PkgTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.home_dir, "mods", "stats", "gpui-kit.d.ts")))  # generated files kept
         self.assertEqual(self.run_cmd("outdated")["items"][0]["status"], "current")
 
+    def test_exact_targets_follow_dialog_order_without_rechecking(self):
+        self.install("stats", "v2")
+        self.commit_upstream("ex/layouts/stats.json", "{}\n", "same name")
+        write(os.path.join(self.home_dir, "layouts", "stats.json"), "{}\n")
+        write(os.path.join(self.home_dir, "layouts", "board.json"), '{"id":"root"}\n')
+        self.run_cmd("adopt")
+        self.commit_upstream("ex/layouts/stats.json", '{"id":"new"}\n', "stats layout")
+        self.commit_upstream("ex/layouts/board.json", '{"id":"new"}\n', "board layout")
+        history, seen = self.gh.history, []
+
+        def observe(repo, path, **kwargs):
+            data = json.loads(self.read("data/pkg/update-progress.json"))
+            seen.append((data["current"], len(data["items"]), path))
+            return history(repo, path, **kwargs)
+
+        self.gh.history = observe
+        result = self.run_cmd("update", "--target", "mod:stats", "--target", "layout:board",
+                              "--target", "mod:stats", "--progress", "batch")
+        self.assertEqual(seen, [("mod:stats", 0, "ex/mods/stats"), ("layout:board", 1, "ex/layouts/board.json")])
+        self.assertEqual(self.read("layouts/stats.json"), "{}\n")
+        self.assertEqual(self.read("layouts/board.json"), '{"id":"new"}\n')
+        self.assertEqual([r["status"] for r in result["items"]], ["updated", "updated"])
+        self.assertEqual(json.loads(self.read("data/pkg/update-progress.json")),
+                         {"id": "batch", "total": 2, "current": None, "items": result["items"], "error": None})
+
+    def test_missing_update_target_never_falls_back_to_all(self):
+        self.install("stats", "v2")
+        self.run_cmd("adopt")
+        result = self.run_cmd("update", "--target", "mod:stats", "--target", "layout:missing")
+        self.assertFalse(result["ok"])
+        self.assertIn("layout:missing", result["reason"])
+        self.assertIn("// v2", self.read("mods/stats/main.js"))
+
+    def test_update_lock_excludes_other_process_and_releases(self):
+        self.install("stats", "v2")
+        self.run_cmd("adopt")
+        with pkg.update_lock(self.home):
+            other = subprocess.run([sys.executable, pkg.__file__, "--json", "update", "--progress", "other",
+                                    "--target", "mod:missing"], capture_output=True, text=True,
+                                   env={**os.environ, "HERDR_APP_HOME": self.home_dir})
+            self.assertNotEqual(other.returncode, 0)
+            self.assertIn("already running", json.loads(other.stdout)["reason"])
+            self.assertFalse(os.path.exists(os.path.join(self.home.data, "update-progress.json")))
+        self.assertEqual(self.run_cmd("update", "stats")["items"][0]["status"], "updated")
+
+    def test_interrupted_update_preserves_completed_packages(self):
+        self.install("stats", "v2")
+        write(os.path.join(self.home_dir, "layouts", "board.json"), '{"id":"root"}\n')
+        self.run_cmd("adopt")
+        history = self.gh.history
+
+        def interrupt(repo, path, **kwargs):
+            if path == "ex/layouts/board.json":
+                self.assertEqual(self.home.load()["mod:stats"]["commit"], self.commits[2])
+                raise OSError("interrupted")
+            return history(repo, path, **kwargs)
+
+        self.gh.history = interrupt
+        result = self.run_cmd("update", "--progress", "first", "--target", "mod:stats", "--target", "layout:board")
+        self.assertFalse(result["ok"])
+        data = json.loads(self.read("data/pkg/update-progress.json"))
+        self.assertEqual(data["error"], "interrupted")
+        self.assertEqual([item["name"] for item in data["items"]], ["stats"])
+        self.gh.history = history
+        retry = self.run_cmd("update", "--progress", "next", "--target", "layout:board")
+        self.assertEqual(retry["items"][0]["status"], "current")
+        self.assertEqual(json.loads(self.read("data/pkg/update-progress.json"))["id"], "next")
+
     def test_update_writes_into_the_same_folder(self):
         # Herdr's hot reload watches the folder: swapping it for a new one leaves the old code running.
         self.install("stats", "v2")
@@ -336,6 +404,7 @@ class PkgTest(unittest.TestCase):
         text = self.read("mods/stats/main.js")
         self.assertIn("patched here", text)
         self.assertIn("upstream addition", text)
+        self.assertEqual(r["modified"], ["main.js"])
         self.assertEqual(self.home.load()["mod:stats"]["modified"], ["main.js"])  # still carries the patch
 
     def test_update_conflict_writes_nothing(self):
@@ -483,6 +552,30 @@ class PkgTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.home_dir, "mods", "nowhere")))
 
     # ---- the status-bar block's daily check
+
+    def test_check_progress_and_offline_list_cache(self):
+        self.install("stats", "v2")
+        write(os.path.join(self.home_dir, "layouts", "board.json"), '{"id":"root"}\n')
+        self.run_cmd("adopt")
+        self.assertIsNone(self.run_cmd("list", "--cached", "600")["outdated"])
+        history, seen = self.gh.history, []
+
+        def observe(repo, path, **kwargs):
+            progress = json.loads(self.read("data/pkg/check-progress.json"))
+            seen.append((progress["current"], len(progress["items"]), progress["total"]))
+            return history(repo, path, **kwargs)
+
+        self.gh.history = observe
+        checked = self.run_cmd("outdated", "--progress", "check-1")
+        self.assertEqual(seen, [("layout:board", 0, 2), ("mod:stats", 1, 2)])
+        progress = json.loads(self.read("data/pkg/check-progress.json"))
+        self.assertEqual((progress["id"], progress["current"], progress["items"]), ("check-1", None, checked["items"]))
+        self.assertNotIn("outdated", self.run_cmd("list"))
+        self.assertEqual(self.run_cmd("list", "--cached", "600")["outdated"], checked)
+        self.assertIsNone(self.run_cmd("list", "--cached", "0")["outdated"])
+        self.assertEqual(len(seen), 2)
+        self.run_cmd("pin", "stats")
+        self.assertIsNone(self.run_cmd("list", "--cached", "600")["outdated"])
 
     def test_outdated_cached_reuses_the_last_check_until_packages_change(self):
         self.install("stats", "v2")

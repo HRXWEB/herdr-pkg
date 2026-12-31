@@ -539,10 +539,15 @@ def classify(home, packages, kind, name):
 
 def cmd_list(home, args):
     packages = home.load()
-    items = [classify(home, packages, k, n) for k, n in home.inventory()]
+    inventory = home.inventory()
+    items = [classify(home, packages, k, n) for k, n in inventory]
+    present = set(inventory)
     gone = [dict(kind=r["kind"], name=r["name"], status="missing") for key, r in packages.items()
-            if (r["kind"], r["name"]) not in set(home.inventory())]
-    return {"items": items + gone}
+            if (r["kind"], r["name"]) not in present]
+    result = {"items": items + gone}
+    if args.cached is not None:
+        result["outdated"] = cached_outdated(home, args.cached)
+    return result
 
 
 def cmd_adopt(home, args, gh):
@@ -640,17 +645,28 @@ def rebase(home, gh, rec):
     return True
 
 
+def cached_outdated(home, seconds):
+    cache = Path(home.data, "outdated.json")
+    with contextlib.suppress(OSError, ValueError):
+        stamp = cache.stat().st_mtime
+        if time.time() - stamp < seconds and (not home.registry.exists() or home.registry.stat().st_mtime <= stamp):
+            result = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(result, dict) and isinstance(result.get("items"), list):
+                return result
+    return None
+
+
 def cmd_outdated(home, args, gh):
-    """With `--cached SECONDS`, the last check's result while it's that fresh (the status-bar
-    block's daily check); every check is saved for it. Saving packages.json drops it."""
-    cache = os.path.join(home.data, "outdated.json")
     if args.cached is not None:
-        with contextlib.suppress(OSError, ValueError):
-            if time.time() - os.path.getmtime(cache) < args.cached:
-                with open(cache, encoding="utf-8") as f:
-                    return json.load(f)
+        cached = cached_outdated(home, args.cached)
+        if cached is not None:
+            return cached
+    before = home.registry.read_bytes() if home.registry.exists() else None
+    packages = home.load()
     out = []
-    for key, rec in sorted(home.load().items()):
+    for key, rec in sorted(packages.items()):
+        if args.progress:
+            write_progress(home, args.progress, len(packages), key, out, command="check")
         up = upstream(gh, rec)
         try:
             sha, date, subject = newest(gh, rec)
@@ -667,9 +683,11 @@ def cmd_outdated(home, args, gh):
         if item["status"] == "conflict":
             item.update(conflicts=c["files"], conflicts_dir=c["dir"])
         out.append(item)
-    os.makedirs(home.data, exist_ok=True)
-    with open(cache, "w", encoding="utf-8") as f:
-        json.dump({"items": out}, f)
+    # An update or install may have invalidated the cache while we were online.
+    if before == (home.registry.read_bytes() if home.registry.exists() else None):
+        write_json_atomic(Path(home.data, "outdated.json"), {"items": out})
+    if args.progress:
+        write_progress(home, args.progress, len(packages), None, out, command="check")
     return {"items": out}
 
 
@@ -781,57 +799,110 @@ def apply_files(home, kind, name, writes, fresh=False):
     return ok, out
 
 
-def cmd_update(home, args, gh):
-    packages = home.load()
-    names = set(args.names or [])
-    out = []
-    for key, rec in sorted(packages.items()):
-        if names and rec["name"] not in names:
-            continue
-        item = {"kind": rec["kind"], "name": rec["name"], "source": rec["source"], "from": rec["commit"]}
-        up = upstream(gh, rec)
+@contextlib.contextmanager
+def update_lock(home):
+    """Keep one updater per Herdr home. Closing the handle (even on exit) releases the lock."""
+    os.makedirs(home.data, exist_ok=True)
+    with open(os.path.join(home.data, "update.lock"), "a+b") as lock:
         try:
-            latest, date, subject = newest(gh, rec)
-            if rebase(home, up, rec):
-                item["from"] = rec["commit"]
-            if same_files(up, rec, latest):
-                rec.pop("conflict", None)
-                out.append({**item, "status": "pinned" if rec.get("pin") else "current"})
-                continue
-            writes, conflicts, merged = plan_update(home, up, rec, latest)
-        except (LookupError, IndexError) as e:
-            out.append({**item, "status": "error", "reason": str(e)})
-            continue
-        item.update(to=latest, date=date, subject=subject, merged=merged, conflicts=conflicts)
-        if conflicts:
-            # Nothing is written: the merged files (with conflict markers) go aside for a person.
-            d = os.path.join(home.data, "conflicts", rec["name"])
-            for rel in conflicts:
-                p = os.path.join(d, rel)
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, "wb") as f:
-                    f.write(writes[rel] or b"")
-            rec["conflict"] = {"to": latest, "files": conflicts, "dir": d}  # for `outdated` to show
-            out.append({**item, "status": "conflict", "conflicts_dir": d})
-            home.log("conflict", kind=rec["kind"], name=rec["name"], to=latest, files=conflicts)
-            continue
-        if args.dry_run:
-            out.append({**item, "status": "would update", "files": sorted(writes)})
-            continue
-        ok, check = apply_files(home, rec["kind"], rec["name"], writes)
-        if not ok:
-            out.append({**item, "status": "check failed, rolled back", "reason": check})
-            home.log("rollback", kind=rec["kind"], name=rec["name"], to=latest)
-            continue
-        theirs = files_at(up.tree(rec["source"], latest), rec["kind"], rec["path"])
-        rec.pop("conflict", None)
-        rec.update(commit=latest, at=time.strftime("%Y-%m-%d"))
-        snapshot(home, rec, theirs)
-        out.append({**item, "status": "updated", "files": sorted(writes)})
-        home.log("update", kind=rec["kind"], name=rec["name"], source=rec["source"], to=latest, merged=merged)
-    if not args.dry_run:
-        home.save(packages)
-    return {"items": out}
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            raise ValueError("A package update is already running.") from exc
+        yield
+
+
+def write_json_atomic(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(value), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_progress(home, run_id, total, current, items, error=None, command="update"):
+    write_json_atomic(Path(home.data, f"{command}-progress.json"),
+                      {"id": run_id, "total": total, "current": current, "items": items, "error": error})
+
+
+def cmd_update(home, args, gh):
+    with update_lock(home):
+        packages = home.load()
+        names = set(args.names)
+        if args.target:
+            keys = list(dict.fromkeys(args.target))
+            for key in keys:
+                if key not in packages:
+                    raise ValueError(f"Unknown update target: {key}")
+        else:
+            keys = [k for k, r in sorted(packages.items()) if not names or r["name"] in names]
+        out = []
+        try:
+            for key in keys:
+                # One snapshot publishes the previous result and the next target together.
+                if args.progress:
+                    write_progress(home, args.progress, len(keys), key, out)
+                item = update_one(home, packages[key], gh, args.dry_run)
+                if args.progress and not args.dry_run:
+                    # Report only results whose registry changes have made it to disk.
+                    home.save(packages)
+                out.append(item)
+            if args.progress:
+                write_progress(home, args.progress, len(keys), None, out)
+            elif not args.dry_run:
+                home.save(packages)
+        except Exception as exc:
+            if args.progress:
+                with contextlib.suppress(OSError):
+                    write_progress(home, args.progress, len(keys), None, out, str(exc))
+            raise
+        return {"items": out}
+
+
+def update_one(home, rec, gh, dry_run):
+    item = {"kind": rec["kind"], "name": rec["name"], "source": rec["source"], "from": rec["commit"]}
+    up = upstream(gh, rec)
+    try:
+        latest, date, subject = newest(gh, rec)
+        if rebase(home, up, rec):
+            item.update({"from": rec["commit"], "modified": rec["modified"]})
+        if same_files(up, rec, latest):
+            rec.pop("conflict", None)
+            return {**item, "status": "pinned" if rec.get("pin") else "current"}
+        writes, conflicts, merged = plan_update(home, up, rec, latest)
+    except (LookupError, IndexError) as e:
+        return {**item, "status": "error", "reason": str(e)}
+    item.update(to=latest, date=date, subject=subject, merged=merged, conflicts=conflicts)
+    if conflicts:
+        # Nothing is written: the merged files (with conflict markers) go aside for a person.
+        d = os.path.join(home.data, "conflicts", rec["name"])
+        for rel in conflicts:
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(writes[rel] or b"")
+        rec["conflict"] = {"to": latest, "files": conflicts, "dir": d}
+        home.log("conflict", kind=rec["kind"], name=rec["name"], to=latest, files=conflicts)
+        return {**item, "status": "conflict", "conflicts_dir": d}
+    if dry_run:
+        return {**item, "status": "would update", "files": sorted(writes)}
+    ok, check = apply_files(home, rec["kind"], rec["name"], writes)
+    if not ok:
+        home.log("rollback", kind=rec["kind"], name=rec["name"], to=latest)
+        return {**item, "status": "check failed, rolled back", "reason": check}
+    theirs = files_at(up.tree(rec["source"], latest), rec["kind"], rec["path"])
+    rec.pop("conflict", None)
+    rec.update(commit=latest, at=time.strftime("%Y-%m-%d"))
+    snapshot(home, rec, theirs)
+    home.log("update", kind=rec["kind"], name=rec["name"], source=rec["source"], to=latest, merged=merged)
+    return {**item, "status": "updated", "files": sorted(writes), "modified": rec["modified"]}
 
 
 # What AGENTS.md asks to tell the person before adding a mod. A text match on the source, so it
@@ -1234,7 +1305,8 @@ def main(argv=None, home=None, gh=None):
     ap = argparse.ArgumentParser(prog="pkg.py", description="Herdr app mods and layouts, like `herdr plugin` for the TUI.")
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("list")
+    sub.add_parser("list").add_argument("--cached", type=int, metavar="SECONDS",
+                                        help="include a recent upstream check in JSON without going online")
     sub.add_parser("rescan").add_argument("names", nargs="*")
     for action in ("diff", "restore"):
         parser = sub.add_parser(action)
@@ -1248,9 +1320,13 @@ def main(argv=None, home=None, gh=None):
     a.add_argument("--import", dest="import_file")
     a.add_argument("--from", dest="source")
     a.add_argument("--dry-run", action="store_true")
-    sub.add_parser("outdated").add_argument("--cached", type=int, metavar="SECONDS")
+    o = sub.add_parser("outdated")
+    o.add_argument("--cached", type=int, metavar="SECONDS")
+    o.add_argument("--progress", metavar="ID", help="publish this run's progress to data/pkg/check-progress.json")
     u = sub.add_parser("update")
     u.add_argument("names", nargs="*")
+    u.add_argument("--target", action="append", metavar="KIND:NAME", help="exact package to update (repeatable)")
+    u.add_argument("--progress", metavar="ID", help="publish this run's progress to data/pkg/update-progress.json")
     u.add_argument("--dry-run", action="store_true")
     i = sub.add_parser("install")
     i.add_argument("source")
@@ -1272,6 +1348,8 @@ def main(argv=None, home=None, gh=None):
         p.add_argument("--kind", choices=["mod", "layout"])
     args = ap.parse_args(argv)
     home = home or Home()
+    if args.command == "update" and args.target and args.names:
+        ap.error("use --target or positional package names, not both")
     if args.command == "adopt" and args.source and len(args.names) != 1:
         ap.error("--from needs exactly one NAME")
     gh = gh or GitHub(os.path.join(home.data, "cache"))
@@ -1292,11 +1370,19 @@ def main(argv=None, home=None, gh=None):
             for row in result["items"]:
                 print(row["kind"], row["name"], row.get("reason") or ", ".join(row["modified"]) or "clean")
         return 0 if result["ok"] else 1
-    result = {"list": lambda: cmd_list(home, args), "adopt": lambda: cmd_adopt(home, args, gh),
-              "outdated": lambda: cmd_outdated(home, args, gh), "update": lambda: cmd_update(home, args, gh),
-              "install": lambda: cmd_install(home, args, gh), "remove": lambda: cmd_remove(home, args),
-              "browse": lambda: cmd_browse(home, args, gh), "pin": lambda: cmd_pin(home, args, gh),
-              "unpin": lambda: cmd_pin(home, args, gh)}[args.command]()
+    commands = {"list": lambda: cmd_list(home, args), "adopt": lambda: cmd_adopt(home, args, gh),
+                "outdated": lambda: cmd_outdated(home, args, gh), "update": lambda: cmd_update(home, args, gh),
+                "install": lambda: cmd_install(home, args, gh), "remove": lambda: cmd_remove(home, args),
+                "browse": lambda: cmd_browse(home, args, gh), "pin": lambda: cmd_pin(home, args, gh),
+                "unpin": lambda: cmd_pin(home, args, gh)}
+    try:
+        result = commands[args.command]()
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "reason": str(exc)}))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(result, indent=2))
     else:

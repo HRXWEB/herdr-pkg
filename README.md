@@ -39,11 +39,17 @@ Each tracked row shows the source repository, recorded commit and status. **Repo
 
 | Action | When to use it |
 | --- | --- |
-| **Refresh** | Check GitHub for new versions. The installed list appears while the check runs. |
+| **Refresh** | Check GitHub now, even if the last check is recent. |
 | **Rescan** | Recalculate local changes against the same commits after changing ignore rules or upgrading from older records. |
-| **Update** | Merge an upstream version into your copy. **Update all** handles several packages together. |
+| **Update** | Merge an upstream version into your copy. **Update all** handles the packages counted on the button. Existing conflicts stay on **Retry**. |
 | **Diff** | Inspect the changes between the recorded commit and your local files. |
 | **Remove** | Click twice to confirm. A copy stays in `data/pkg/removed/`. |
+
+Opening Packages reads your installed files and reuses an upstream check for up to 10 minutes. During a check, **Checking 12/51 · mod stats** shows the current package. Each row gets its result as the check advances. You can close Packages and reopen it to follow the same check.
+
+During an update, the buttons dim and the dialog shows the current package, for example **Updating 2/5 · mod stats**. Closing Packages leaves the update running. Reopen it to see progress. Herdr sends one notification when the batch finishes.
+
+Successful rows lose their update buttons immediately. Failures and conflicts keep their actions. The dialog uses the command results directly. Choose **Refresh** for a new upstream check.
 
 ### Review and restore local changes
 
@@ -77,8 +83,8 @@ Use `--kind mod` or `--kind layout` to distinguish packages with the same name o
 | `browse [QUERY]` | Search the package index. |
 | `install OWNER/REPO[/FOLDER] [--ref REF] [--as NAME]` | Preview the installation. Add `--yes` to install. |
 | `adopt [NAME...] [--from OWNER/REPO]` | Match existing packages. Use `--from` with one name to specify a repository. |
-| `list` | Show installed mods and layouts with their local status. |
-| `outdated [--cached SECONDS]` | Check for upstream changes, optionally reusing a recent result. |
+| `list [--cached SECONDS]` | Show local status. With `--cached`, include a recent upstream result in JSON without using the network. |
+| `outdated [--cached SECONDS] [--progress ID]` | Check for upstream changes, optionally reusing a recent result or publishing progress to `data/pkg/check-progress.json`. |
 | `rescan [NAME...]` | Refresh recorded file hashes without changing versions. |
 | `diff NAME [--kind KIND]` | Print a unified diff against the recorded commit. |
 | `restore NAME [--kind KIND] --yes` | Back up the package and discard its local changes. |
@@ -86,6 +92,8 @@ Use `--kind mod` or `--kind layout` to distinguish packages with the same name o
 | `pin NAME [REF] [--kind KIND]` | Pin a commit or tag, follow a branch, or keep the installed commit if no ref is given. |
 | `unpin NAME [--kind KIND]` | Follow the default branch again. |
 | `remove NAME [--kind KIND]` | Move a tracked package to `data/pkg/removed/`. |
+
+To select exact targets, use `update --target mod:stats --target layout:board`. The dialog also passes `--progress ID` to publish the current target and completed results in `data/pkg/update-progress.json`. Only one update can run at a time per Herdr home.
 
 ## Ignore generated files
 
@@ -142,10 +150,11 @@ The installed list works offline. Fetching uncached upstream files and checking 
 
 ```sh
 python3 -m unittest discover -s tests
+node --test tests/dialog.test.mjs
 herdr-app check mods/pkg
 ```
 
-The tests use temporary Git repositories. [pkg.py](mods/pkg/pkg.py) implements the CLI. [main.js](mods/pkg/main.js) runs it with `--json` and renders the dialog. See [RECIPE.md](RECIPE.md) for the package structure.
+The Python tests use temporary Git repositories. The dialog tests use Node.js 22.15+ with a simulated Herdr environment. [pkg.py](mods/pkg/pkg.py) implements the CLI. [main.js](mods/pkg/main.js) runs it with `--json` and renders the dialog. See [RECIPE.md](RECIPE.md) for the package structure.
 
 ## Credits
 

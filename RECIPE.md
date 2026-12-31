@@ -19,8 +19,10 @@ A dialog for the mods and layouts you've added to Herdr app: where each came fro
 
 ## How it behaves
 
-- Opening it lists what's installed at once (`pkg.py list`), then checks for updates (`pkg.py outdated`, network) and fills in the statuses.
-- Update, Adopt, Remove, Install run the matching `pkg.py` command and refresh the list; an install or update posts a `success` notification.
+- Opening it reads the local list and checks for results less than 10 minutes old (`pkg.py list --cached 600`). When needed, `pkg.py outdated --progress ID` reports the position, total, current package and completed rows. The check continues after closing the dialog. Reopen to follow it or use Refresh to bypass cached results.
+- Update all runs one `pkg.py update` with an exact `--target kind:name` for each pending update. Conflicts have their own Retry action. The dialog dims update controls and shows the position, total and package while updating.
+- A zero-size Herdr window receives the result even if the dialog closes. Reopening the dialog shows progress from `data/pkg/update-progress.json`. On completion, apply the returned statuses directly and send one summary notification. Refresh starts a new upstream check.
+- Adopt, Remove and Install run the matching `pkg.py` command and refresh the list. An install posts a success notification.
 - Browse loads herdr.dev's index the first time it's opened (cached a day); typing filters by repo, description, mod and layout names.
 - `esc` goes back from Review to Browse, otherwise closes the dialog.
 - No agent statuses: it doesn't show agents.
@@ -44,7 +46,7 @@ A dialog for the mods and layouts you've added to Herdr app: where each came fro
 
 ## Done when
 
-- `python3 -m unittest discover -s tests` and `herdr-app check mods/pkg` pass.
+- `python3 -m unittest discover -s tests`, `node --test tests/dialog.test.mjs` and `herdr-app check mods/pkg` pass.
 - `pkg.py adopt` on a home with mods installed by hand records each one's repo and the commit it matches; a patched one is marked modified.
 - `pkg.py update` on a modified mod with an upstream change merges both; a conflicting one writes nothing and leaves the merged file in `data/pkg/conflicts/`.
 - Alt+Shift+P shows Mods and Layouts in their own sections with their statuses; Browse lists herdr.dev's packages; Review then Install adds one.

@@ -4,13 +4,14 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, appHome, props, closeOverlay, notify, theme, window, run } from "herdr";
+import { exec, appHome, checking, readTextFile, props, openOverlay, closeOverlay, notify, theme, window, run } from "herdr";
 
 const short = (sha) => (sha ? sha.slice(0, 7) : "?");
 const opener = () => (window()?.platform === "macos" ? "open" : window()?.platform === "windows" ? "explorer" : "xdg-open");
 // Windows has no python3: the py launcher (python.org's installer), else python (the Store's).
 // exec's default is 30 s; rebuilding herdr.dev's index (500+ repos, once a day) can take that long.
 const TIMEOUT = 10 * 60 * 1000;
+const CHECK_CACHE_SECONDS = 10 * 60;
 const pythons = () => (window()?.platform === "windows" ? [["py", "-3"], ["python"]] : [["python3"]]);
 
 const KINDS = {
@@ -20,6 +21,8 @@ const KINDS = {
 
 // status -> [label, theme color key, what it means]
 const STATUS = {
+  checking: ["Checking…", "working", "Looking for a newer version…"],
+  updating: ["Updating…", "working", "Applying the update…"],
   current: ["up to date", "done", "Same files as the newest upstream commit."],
   update: ["update", "blocked", "Upstream has a newer version."],
   pinned: ["pinned", "muted", "Pinned to a tag or commit; updates skip it (pkg.py unpin NAME to follow upstream)."],
@@ -33,16 +36,153 @@ const STATUS = {
   missing: ["missing", "blocked", "Recorded but no longer installed."],
 };
 
+async function pkg(args) {
+  let r, err;
+  for (const [cmd, ...pre] of pythons()) {
+    try {
+      r = await exec(cmd, [...pre, `${appHome()}/mods/pkg/pkg.py`, "--json", ...args], { timeout: TIMEOUT });
+      break;
+    } catch (e) {
+      // A timed-out update may have already installed some of its targets.
+      if (/time(d)?\s*out/i.test(String(e))) throw e;
+      err = e;
+    }
+  }
+  if (!r) throw err;
+  if (r.code !== 0) {
+    let result;
+    try { result = JSON.parse(r.stdout); } catch { /* Python traceback */ }
+    throw new Error(result?.reason || result?.items?.find(i => i.reason)?.reason || (r.stderr || r.stdout).trim().split("\n").pop());
+  }
+  return JSON.parse(r.stdout);
+}
+
+const keyOf = (i) => `${i.kind}:${i.name}`;
+const successful = (i) => ["updated", "current", "pinned"].includes(i.status);
+
+// Herdr shares this module across copies, including a newly opened dialog.
+let running = null;
+let activeCheck = null;
+const listeners = new Set();
+
+async function readProgress(job) {
+  try {
+    const data = JSON.parse(await readTextFile(`${appHome()}/data/pkg/${job.kind}-progress.json`));
+    if (data?.id === job.id && Array.isArray(data.items)) return data;
+  } catch { /* The command result remains authoritative if progress is unavailable. */ }
+}
+
+function watchProgress(cx, job, onChange) {
+  const poll = async cx => {
+    if (window()?.visible === false) return;
+    const data = await readProgress(job);
+    if (data && data.current && (job === running || job === activeCheck)) onChange(data, cx);
+  };
+  cx.spawn(poll);
+  return cx.timer.every(400, cx => cx.spawn(poll));
+}
+
+function summarize(items, error) {
+  const count = items.filter(i => i.status === "updated").length;
+  const bad = items.filter(i => !successful(i));
+  const conflicts = bad.filter(i => i.status === "conflict").length;
+  const failed = bad.length - conflicts;
+  const parts = [`${count} updated`];
+  if (conflicts) parts.push(`${conflicts} conflict${conflicts === 1 ? "" : "s"}`);
+  if (failed) parts.push(`${failed} failed`);
+  if (error) parts.push("update interrupted");
+  const title = error || bad.length ? parts.join(" · ") :
+    count ? `Updated ${count} package${count === 1 ? "" : "s"}` : "Nothing to update";
+  const body = [error, ...bad.map(i => `${i.name}: ${i.reason || i.status}`)].filter(Boolean).join("\n");
+  return { title, body, level: error ? "error" : bad.length ? "warning" : "success" };
+}
+
+function createJob(kind) {
+  const job = { kind, id: `${Date.now()}-${Math.random()}` };
+  job.done = new Promise(resolve => { job.finish = resolve; });
+  return job;
+}
+
+// Herdr keeps an exec process alive when a dialog closes, but drops its callback.
+// An unfocused, zero-size window owns the callback for the lifetime of the command.
+function openWorker(job) {
+  try {
+    openOverlay({ mod: "pkg", kind: "window", frame: "none", at: { x: 0, y: 0 }, props: { worker: job.id } });
+  } catch (e) {
+    finishJob(job, [], String(e?.message ?? e));
+  }
+}
+
+function startUpdate(cx, targets, items, outdated) {
+  const job = { ...createJob("update"), targets, items, outdated };
+  running = job;
+  for (const listen of listeners) listen(job);
+  listeners.clear();
+  cx.notify();
+  openWorker(job);
+}
+
+function startCheck() {
+  if (activeCheck) return activeCheck;
+  const job = createJob("check");
+  activeCheck = job;
+  openWorker(job);
+  return job;
+}
+
+function finishJob(job, results, error) {
+  if (job === activeCheck) {
+    activeCheck = null;
+    job.finish({ results, error });
+  } else if (job === running) {
+    const summary = summarize(results, error);
+    running = null;
+    job.finish({ results, summary });
+    notify(summary);
+  }
+}
+
+function runWorker(cx, job, overlay) {
+  cx.spawn(async () => {
+    let results, error;
+    try {
+      const args = job.kind === "check" ? ["outdated"] : ["update", ...job.targets.flatMap(key => ["--target", key])];
+      results = (await pkg([args[0], "--progress", job.id, ...args.slice(1)])).items;
+      if (!Array.isArray(results)) throw new Error("Missing package results");
+    } catch (e) {
+      error = String(e?.message || e);
+      results = (await readProgress(job))?.items ?? [];
+    }
+    try {
+      finishJob(job, results, error);
+    } finally {
+      closeOverlay(overlay);
+    }
+  }, { owner: null });
+}
+
 export default class Pkg extends View {
   init(_props, cx) {
+    this.worker = props()?.worker;
+    if (this.worker) {
+      this.job = [running, activeCheck].find(job => job?.id === this.worker);
+      if (this.job) runWorker(cx, this.job, props().overlay);
+      else closeOverlay(props().overlay);
+      return;
+    }
     // In a layout with props {bar: true}: a status-bar block, "↑ N" when updates wait (checked
     // once a day; the cache is shared with the dialog and dropped when packages change).
     this.bar = Boolean(props()?.bar);
     if (this.bar) {
       this.waiting = [];
+      if (checking()) return;
+      this.listenForUpdates(cx);
       const check = (cx) => cx.spawn(async (cx) => {
+        if (running || activeCheck) return;
+        const generation = this.generation;
         try {
-          const o = await this.pkg(["outdated", "--cached", String(24 * 3600)]);
+          const o = await pkg(["outdated", "--cached", String(24 * 3600)]);
+          if (generation !== this.generation) return;
           this.waiting = o.items.filter((i) => i.status === "update" || i.status === "conflict");
         } catch { /* offline or no python: show nothing */ }
         cx.notify();
@@ -63,21 +203,9 @@ export default class Pkg extends View {
     this.search = InputState.new({ placeholder: "Search mods and layouts" });
     this.search.on("change", (_e, cx) => { this.query = this.search.value(); cx.notify(); });
     this.handle.focus();
-    cx.spawn(async (cx) => this.refresh(cx));
-  }
-
-  async pkg(args) {
-    let r, err;
-    for (const [cmd, ...pre] of pythons()) {
-      try { r = await exec(cmd, [...pre, `${appHome()}/mods/pkg/pkg.py`, "--json", ...args], { timeout: TIMEOUT }); break; } catch (e) { err = e; }
-    }
-    if (!r) throw err;
-    if (r.code !== 0) {
-      let result;
-      try { result = JSON.parse(r.stdout); } catch { /* Python traceback */ }
-      throw new Error(result?.reason || result?.items?.find(i => i.reason)?.reason || (r.stderr || r.stdout).trim().split("\n").pop());
-    }
-    return JSON.parse(r.stdout);
+    if (checking()) return;
+    this.listenForUpdates(cx);
+    if (!running) cx.spawn(cx => this.refresh(cx, true));
   }
 
   async work(cx, label, fn) {
@@ -93,25 +221,45 @@ export default class Pkg extends View {
     cx.notify();
   }
 
-  async refresh(cx) {
+  async refresh(cx, useCache = false) {
+    if (running) return;
+    const generation = ++this.generation;
+    const pending = activeCheck;
+    let list;
     await this.work(cx, "Reading what's installed…", async () => {
-      this.items = (await this.pkg(["list"])).items;
+      list = await pkg(useCache ? ["list", "--cached", String(CHECK_CACHE_SECONDS)] : ["list"]);
     });
-    // The update check uses the network; the list shows meanwhile.
-    this.checking = true;
-    cx.notify();
-    try {
-      const o = await this.pkg(["outdated"]);
-      this.outdated = Object.fromEntries(o.items.map((i) => [`${i.kind}:${i.name}`, i]));
-    } catch (e) {
-      this.message = `Couldn't check for updates: ${e?.message ?? e}`;
+    if (this.closed || generation !== this.generation || !list) return;
+    this.items = list.items;
+    const show = items => { this.outdated = Object.fromEntries(items.map(i => [keyOf(i), i])); };
+    if (list.outdated && !pending && !activeCheck) {
+      show(list.outdated.items);
+      cx.notify();
+      return;
     }
+    const job = pending ?? startCheck();
+    this.checking = true;
+    this.checkProgress = null;
+    const timer = watchProgress(cx, job, (data, cx) => {
+      if (this.closed || generation !== this.generation || data.items.length <= (this.checkProgress?.items.length ?? -1)) return;
+      this.checkProgress = data;
+      show(data.items);
+      cx.notify();
+    });
+    cx.notify();
+    const { results, error } = await job.done;
+    if (this.closed) return;
+    timer.cancel();
+    if (generation !== this.generation) return;
     this.checking = false;
+    this.checkProgress = null;
+    show(results);
+    if (error) this.message = `Couldn't check for updates: ${error}`;
     cx.notify();
   }
 
   status(item) {
-    const o = this.outdated[`${item.kind}:${item.name}`];
+    const o = this.outdated[keyOf(item)];
     if (o?.status === "update" || o?.status === "conflict" || o?.status === "pinned") return o.status;
     if (o?.status === "error") return "error";
     if (item.status === "modified") return "modified";
@@ -122,19 +270,19 @@ export default class Pkg extends View {
   // ---- actions
 
   rescan(cx) {
-    if (this.busy) return;
+    if (this.busy || running) return;
     cx.spawn(async (cx) => this.work(cx, "Comparing installed files with recorded commits…", async () => {
-      const result = await this.pkg(["rescan"]);
-      this.items = (await this.pkg(["list"])).items;
+      const result = await pkg(["rescan"]);
+      this.items = (await pkg(["list"])).items;
       const count = result.items.filter((i) => i.modified?.length).length;
       this.message = `Checked ${result.items.length} packages · ${count} modified`;
     }));
   }
 
   diff(cx, item) {
-    if (this.busy) return;
+    if (this.busy || running) return;
     cx.spawn(async (cx) => this.work(cx, "Loading changes…", async () => {
-      const result = await this.pkg(["diff", item.name, "--kind", item.kind]);
+      const result = await pkg(["diff", item.name, "--kind", item.kind]);
       if (!result.files.length) { this.message = "No changes. Use Rescan to refresh old records."; return; }
       this.preview = { ...result, item, page: 0, lines: result.diff.split("\n") };
       this.tab = "diff";
@@ -142,13 +290,13 @@ export default class Pkg extends View {
   }
 
   restore(cx) {
-    if (this.busy) return;
+    if (this.busy || running) return;
     const p = this.preview;
     if (!p.confirm) { p.confirm = true; cx.notify(); return; }
     p.confirm = false;
     cx.spawn(async (cx) => this.work(cx, "Restoring recorded version…", async () => {
-      await this.pkg(["restore", p.item.name, "--kind", p.item.kind, "--yes", "--expect", p.token]);
-      this.items = (await this.pkg(["list"])).items;
+      await pkg(["restore", p.item.name, "--kind", p.item.kind, "--yes", "--expect", p.token]);
+      this.items = (await pkg(["list"])).items;
       this.tab = "installed";
       this.message = `Restored ${p.item.name} to ${short(p.commit)}. Backup in data/pkg/backup/.`;
       if (this.outdated[`${p.item.kind}:${p.item.name}`]?.status === "conflict") await this.refresh(cx);
@@ -165,7 +313,7 @@ export default class Pkg extends View {
         .child(div().flex_1().truncate().child(`${p.item.kind} · ${p.item.name} @ ${short(p.commit)} · ${p.files.length} files`))
         .when(start > 0, el => el.child(this.button(t, "prev", "Previous", cx => page(p.page - 1, cx))))
         .when(start + 150 < p.lines.length, el => el.child(this.button(t, "next", "Next", cx => page(p.page + 1, cx))))
-        .when(p.files.length > 0, el => el.child(this.button(t, "restore", p.confirm ? "Confirm restore" : "Restore", cx => this.restore(cx)))),
+        .when(p.files.length > 0, el => el.child(this.actionButton(t, "restore", p.confirm ? "Confirm restore" : "Restore", cx => this.restore(cx)))),
       div().text_size(12).text_color(p.confirm ? t.blocked : t.muted).child(p.confirm ?
         "Replace all listed changes and delete listed additions? A backup will be kept." :
         "Recorded commit → local files. Restore affects all pages. Ignored files stay in place."),
@@ -176,25 +324,82 @@ export default class Pkg extends View {
     ];
   }
 
-  update(cx, names) {
-    cx.spawn(async (cx) => this.work(cx, `Updating ${names.length ? names.join(", ") : "everything"}…`, async () => {
-      const r = await this.pkg(["update", ...names]);
-      const done = r.items.filter((i) => i.status === "updated");
-      const bad = r.items.filter((i) => !["updated", "current", "pinned"].includes(i.status));
-      this.message = [done.length ? `Updated ${done.map((i) => i.name).join(", ")}.` : "",
-        ...bad.map((i) => `${i.name}: ${i.status}${i.conflicts?.length ? ` in ${i.conflicts.join(", ")} (see ${i.conflicts_dir})` : i.reason ? `: ${i.reason}` : ""}`)]
-        .filter(Boolean).join(" ") || "Nothing to update.";
-      if (done.length) notify({ title: `Updated ${done.length}`, body: done.map((i) => i.name).join("\n"), level: "success" });
-      const conflicted = bad.filter((i) => i.status === "conflict");
-      if (conflicted.length) notify({ title: `Not updated: conflict${conflicted.length > 1 ? "s" : ""}`, level: "warning",
-        body: conflicted.map((i) => `${i.name}: ${i.conflicts.join(", ")}\n${i.conflicts_dir}`).join("\n") });
-      await this.refresh(cx);
-    }));
+  update(cx, items) {
+    if (running || this.busy || this.checking || !items.length) return;
+    startUpdate(cx, items.map(keyOf), this.items, this.outdated);
+  }
+
+  close() {
+    this.closed = true;
+    listeners.delete(this.onStart);
+    // Switching layouts can tear down even a window. Never leave a stale lock in the UI.
+    if (this.job) finishJob(this.job, [], "Lost contact with the package manager. Refresh to see installed versions.");
+  }
+
+  listenForUpdates(cx) {
+    this.generation = 0;
+    cx.spawn(async cx => {
+      for (;;) {
+        const job = running ?? await new Promise(resolve => {
+          this.onStart = resolve;
+          listeners.add(resolve);
+        });
+        this.generation++;
+        this.checking = false;
+        this.checkProgress = null;
+        this.items = job.items;
+        this.outdated = { ...job.outdated };
+        this.message = null;
+        this.index = 0;
+        let timer;
+        if (!this.bar) {
+          timer = watchProgress(cx, job, (data, cx) => {
+            const index = job.targets.indexOf(data.current);
+            if (!this.closed && index > this.index) {
+              this.applyResults(data.items.slice(this.index));
+              this.index = index;
+              cx.notify();
+            }
+          });
+        }
+        cx.notify();
+        const { results, summary } = await job.done;
+        if (this.closed) return;
+        timer?.cancel();
+        this.index = 0;
+        this.applyResults(results);
+        this.message = [summary.title, summary.body].filter(Boolean).join(" · ");
+        cx.notify();
+      }
+    });
+  }
+
+  applyResults(results) {
+    const byKey = new Map(results.map(i => [keyOf(i), i]));
+    this.items = this.items.map(item => {
+      const key = keyOf(item);
+      const result = byKey.get(key);
+      if (!result) return item;
+      if (result.status === "conflict") {
+        this.outdated[key] = { ...result, installed: result.from };
+      } else if (successful(result)) {
+        const commit = result.to ?? result.from;
+        this.outdated[key] = { installed: commit, status: result.status === "pinned" ? "pinned" : "current" };
+        if (result.modified) return { ...item, commit, modified: result.modified, edited: [],
+          status: result.modified.length ? "modified" : "tracked" };
+        return { ...item, commit };
+      } else {
+        this.outdated[key] = { ...this.outdated[key], failure: result.reason || result.status };
+      }
+      return item;
+    });
+    if (this.bar) this.waiting = Object.values(this.outdated).filter(i => ["update", "conflict"].includes(i.status));
   }
 
   adopt(cx, names) {
+    if (this.busy || running) return;
     cx.spawn(async (cx) => this.work(cx, "Looking for where these came from…", async () => {
-      const r = await this.pkg(["adopt", ...names]);
+      const r = await pkg(["adopt", ...names]);
       this.message = [r.adopted.length ? `Adopted ${r.adopted.map((a) => `${a.name} (${a.source})`).join(", ")}.` : "",
         ...r.untracked.map((u) => `${u.name}: ${u.reason}`), ...r.skipped.map((u) => `${u.name}: ${u.reason}`)].filter(Boolean).join(" ");
       await this.refresh(cx);
@@ -202,6 +407,7 @@ export default class Pkg extends View {
   }
 
   remove(cx, item) {
+    if (this.busy || running) return;
     if (this.confirmRemove !== `${item.kind}:${item.name}`) {
       this.confirmRemove = `${item.kind}:${item.name}`;
       cx.notify();
@@ -209,7 +415,7 @@ export default class Pkg extends View {
     }
     this.confirmRemove = null;
     cx.spawn(async (cx) => this.work(cx, `Removing ${item.name}…`, async () => {
-      const r = await this.pkg(["remove", item.name, "--kind", item.kind]);
+      const r = await pkg(["remove", item.name, "--kind", item.kind]);
       this.message = r.ok ? `Removed ${item.kind} ${item.name} (a copy is kept in ${r.moved_to}).` : r.reason;
       await this.refresh(cx);
     }));
@@ -226,13 +432,13 @@ export default class Pkg extends View {
       cx.spawn(async (cx) => {
         let stale = false;
         await this.work(cx, "Loading herdr.dev's mods and layouts…", async () => {
-          ({ packages: this.packages, stale } = await this.pkg(["browse", "--stale"]));
+          ({ packages: this.packages, stale } = await pkg(["browse", "--stale"]));
         });
         if (!stale) return;
         this.refreshing = true;
         cx.notify();
         try {
-          this.packages = (await this.pkg(["browse"])).packages;
+          this.packages = (await pkg(["browse"])).packages;
         } catch (_e) {} // ponytail: keep the old list; the next Browse tries again
         this.refreshing = false;
         cx.notify();
@@ -246,14 +452,15 @@ export default class Pkg extends View {
     this.tab = "review";
     this.review = null;
     cx.spawn(async (cx) => this.work(cx, `Reading ${source}…`, async () => {
-      this.review = { source, as, ...(await this.pkg(["install", source, ...(as ? ["--as", as] : [])])) };
+      this.review = { source, as, ...(await pkg(["install", source, ...(as ? ["--as", as] : [])])) };
     }));
   }
 
   install(cx) {
+    if (this.busy || running) return;
     const { source, as } = this.review;
     cx.spawn(async (cx) => this.work(cx, `Installing ${source}…`, async () => {
-      const r = await this.pkg(["install", source, "--yes", ...(as ? ["--as", as] : [])]);
+      const r = await pkg(["install", source, "--yes", ...(as ? ["--as", as] : [])]);
       if (!r.ok) {
         this.message = r.reason;
         return;
@@ -269,12 +476,18 @@ export default class Pkg extends View {
 
   // ---- view pieces
 
-  button(t, id, label, onClick, strong) {
+  actionButton(t, id, label, onClick, { strong = false, waitForCheck = false } = {}) {
+    const disabled = () => Boolean(running || this.busy || (waitForCheck && this.checking));
+    return this.button(t, id, label, cx => { if (!disabled()) onClick(cx); }, strong, disabled());
+  }
+
+  button(t, id, label, onClick, strong, disabled = false) {
     return div().id(id).px(9).h(24).flex().items_center().rounded(6).flex_none().text_size(12)
-      .border_1().border_color(strong ? t.accent : t.border)
-      .when(strong, (el) => el.bg(t.accent).text_color(t.accent_foreground))
-      .when(!strong, (el) => el.text_color(t.foreground).hover((s) => s.bg(t.hover)))
-      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+      .border_1().border_color(strong && !disabled ? t.accent : t.border)
+      .when(disabled, el => el.bg(t.surface).text_color(t.muted))
+      .when(!disabled && strong, el => el.bg(t.accent).text_color(t.accent_foreground))
+      .when(!disabled && !strong, el => el.text_color(t.foreground).hover(s => s.bg(t.hover)))
+      .when(!disabled, el => el.on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); }))
       .child(label);
   }
 
@@ -287,22 +500,24 @@ export default class Pkg extends View {
   }
 
   row(t, item) {
-    const st = this.status(item);
+    const key = keyOf(item);
+    const st = running?.targets[this.index ?? 0] === key ? "updating" :
+      this.checkProgress?.current === key ? "checking" : this.status(item);
     const [label, color, meaning] = STATUS[st] ?? [st, "dim", ""];
-    const key = `${item.kind}:${item.name}`;
     const source = item.source ? `${item.source} @ ${short(this.outdated[key]?.installed ?? item.commit)}` :
       item.cloned_from ? `clone of ${item.cloned_from.name} (${item.cloned_from.version})` : "";
     const o = this.outdated[key];
-    const note = st === "error" ? o.reason : st === "update" ? `→ ${short(o.latest)} ${o.date}: ${o.subject}` :
+    const note = st === "updating" || st === "checking" ? meaning : o?.failure || (st === "error" ? o.reason : st === "update" ? `→ ${short(o.latest)} ${o.date}: ${o.subject}` :
       st === "conflict" ? `conflict in ${o.conflicts.join(", ")}: merge by hand from ${o.conflicts_dir}, then Retry` :
       item.edited?.length ? `edited here since: ${item.edited.join(", ")}` :
-      st === "modified" ? `differs from upstream in ${item.modified.join(", ")}` : meaning;
+      st === "modified" ? `differs from upstream in ${item.modified.join(", ")}` : meaning);
     const actions = [];
-    if (st === "update" || st === "conflict") actions.push(this.button(t, `up-${key}`, st === "update" ? "Update" : "Retry", (cx) => this.update(cx, [item.name]), true));
-    if (st === "untracked") actions.push(this.button(t, `ad-${key}`, "Adopt", (cx) => this.adopt(cx, [item.name])));
-    if (item.modified?.length || item.edited?.length) actions.push(this.button(t, `diff-${key}`, "Diff", (cx) => this.diff(cx, item)));
+    if (st === "update" || st === "conflict") actions.push(this.actionButton(t, `up-${key}`,
+      st === "update" ? "Update" : "Retry", cx => this.update(cx, [item]), { strong: true, waitForCheck: true }));
+    if (st === "untracked") actions.push(this.actionButton(t, `ad-${key}`, "Adopt", (cx) => this.adopt(cx, [item.name])));
+    if (item.modified?.length || item.edited?.length) actions.push(this.actionButton(t, `diff-${key}`, "Diff", (cx) => this.diff(cx, item)));
     if (item.source) actions.push(this.button(t, `gh-${key}`, "Repo", () => this.openRepo(item.source)));
-    if (item.source) actions.push(this.button(t, `rm-${key}`, this.confirmRemove === key ? "Remove?" : "Remove", (cx) => this.remove(cx, item)));
+    if (item.source) actions.push(this.actionButton(t, `rm-${key}`, this.confirmRemove === key ? "Remove?" : "Remove", (cx) => this.remove(cx, item)));
     return h_flex().id(`row-${key}`).px(10).py(6).gap(10).items_center().rounded(7).flex_none().hover((s) => s.bg(t.hover))
       .child(div().w(8).h(8).rounded(4).flex_none().bg(t[color] ?? t.dim))
       .child(v_flex().flex_1().min_w(0)
@@ -324,19 +539,33 @@ export default class Pkg extends View {
       .children(items.length ? items.map((i) => this.row(t, i)) : [div().px(10).text_size(12).text_color(t.dim).child("None installed.")]);
   }
 
+  progressLabel() {
+    if (!running) {
+      const p = this.checkProgress;
+      return p ? `Checking ${p.items.length + 1}/${p.total} · ${p.current.replace(":", " ")}` : "Checking for updates…";
+    }
+    const index = this.index ?? 0;
+    return `Updating ${index + 1}/${running.targets.length} · ${running.targets[index].replace(":", " ")}`;
+  }
+
   installedView(t) {
     const errors = this.items.filter(i => this.status(i) === "error").length;
     const updates = this.items.filter((i) => this.status(i) === "update");
     const untracked = this.items.filter((i) => i.status === "untracked");
+    const conflicts = this.items.filter(i => this.status(i) === "conflict").length;
+    const status = [updates.length && `${updates.length} update${updates.length > 1 ? "s" : ""} available`,
+      conflicts && `${conflicts} conflict${conflicts === 1 ? "" : "s"}`, errors && `${errors} checks failed`]
+      .filter(Boolean).join(" · ") || "No pending updates";
+    const batch = running?.targets.length > 1;
     return [
       h_flex().gap(8).items_center()
-        .child(div().text_size(12).text_color(this.checking ? t.working : t.dim)
-          .child(this.checking ? "Checking for updates…" : updates.length ? `${updates.length} update${updates.length > 1 ? "s" : ""} available` : errors ? `${errors} checks failed` : "No pending updates"))
-        .child(div().flex_1())
-        .when(untracked.length > 0, (el) => el.child(this.button(t, "adopt-all", `Adopt ${untracked.length} untracked`, (cx) => this.adopt(cx, untracked.map((i) => i.name)))))
-        .when(updates.length > 1, (el) => el.child(this.button(t, "update-all", `Update all (${updates.length})`, (cx) => this.update(cx, []), true)))
-        .child(this.button(t, "rescan", "Rescan", (cx) => this.rescan(cx)))
-        .child(this.button(t, "refresh", "Refresh", (cx) => cx.spawn(async (cx) => this.refresh(cx)))),
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(running || this.checking ? t.working : t.dim)
+          .child(running || this.checking ? this.progressLabel() : status))
+        .when(untracked.length > 0, (el) => el.child(this.actionButton(t, "adopt-all", `Adopt ${untracked.length} untracked`, (cx) => this.adopt(cx, untracked.map((i) => i.name)))))
+        .when(batch || updates.length > 1, el => el.child(this.actionButton(t, "update-all",
+          batch ? "Updating…" : `Update all (${updates.length})`, cx => this.update(cx, updates), { strong: true, waitForCheck: true })))
+        .child(this.actionButton(t, "rescan", "Rescan", (cx) => this.rescan(cx)))
+        .child(this.actionButton(t, "refresh", "Refresh", cx => cx.spawn(cx => this.refresh(cx)), { waitForCheck: true })),
       v_flex().id("installed-list").flex_1().min_h(0).gap(16).overflow_y_scrollbar()
         .child(this.section(t, "mod", this.items.filter((i) => i.kind === "mod")))
         .child(this.section(t, "layout", this.items.filter((i) => i.kind === "layout"))),
@@ -401,7 +630,7 @@ export default class Pkg extends View {
         .child(div().flex_1())
         .child(this.button(t, "rv-repo", "Repo", () => this.openRepo(r.source.split("/").slice(0, 2).join("/"))))
         .child(this.button(t, "rv-back", "Back", (cx) => { this.tab = "browse"; cx.notify(); }))
-        .when(can, (el) => el.child(this.button(t, "rv-install", "Install", (cx) => this.install(cx), true)))
+        .when(can, (el) => el.child(this.actionButton(t, "rv-install", "Install", (cx) => this.install(cx), { strong: true })))
         .when(!!as, (el) => el.child(this.button(t, "rv-as", `Review as ${as}`, (cx) => this.startReview(cx, { repo: r.source }, as), true))),
     ];
   }
@@ -417,6 +646,7 @@ export default class Pkg extends View {
   }
 
   render(_cx) {
+    if (this.worker) return div().size(0);
     const t = theme();
     if (this.bar) return this.barView(t);
     const body = this.tab === "diff" ? this.diffView(t) : this.tab === "browse" ? this.browseView(t) : this.tab === "review" ? this.reviewView(t) : this.installedView(t);
@@ -437,7 +667,8 @@ export default class Pkg extends View {
         .child(div().flex_1())
         .when(Boolean(props()?.overlay), (el) => el.child(this.button(t, "close", "Close", () => closeOverlay(props().overlay)))))
       .children(body)
+      .when(Boolean(running || this.checking) && this.tab !== "installed", el => el.child(div().text_size(12).text_color(t.working).child(this.progressLabel())))
       .when(Boolean(this.busy), (el) => el.child(div().text_size(12).text_color(t.working).child(this.busy)))
-      .when(Boolean(this.message) && !this.busy, (el) => el.child(div().text_size(12).text_color(t.foreground).child(this.message)));
+      .when(Boolean(this.message) && !this.busy, (el) => el.child(div().truncate().text_size(12).text_color(t.foreground).child(this.message)));
   }
 }
